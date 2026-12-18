@@ -31,7 +31,7 @@ fn main() {
             cx.spawn(async move |cx| {
                 if let Err(err) = opening.await {
                     eprintln!("diffed: failed to open window: {err:#}");
-                    let _ = cx.update(|cx| cx.quit());
+                    cx.update(|cx| cx.quit());
                 }
             })
             .detach();

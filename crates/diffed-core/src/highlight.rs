@@ -1,9 +1,11 @@
 use std::ops::Range;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{Color, FontStyle, Theme, ThemeSet};
-use syntect::parsing::{SyntaxReference, SyntaxSet};
+use syntect::highlighting::{
+    Color, FontStyle, HighlightIterator, HighlightState, Highlighter, Theme, ThemeSet,
+};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
 use crate::diff::TextDiff;
 use crate::types::{ByteSpan, DiffOptions, RelPath};
@@ -129,6 +131,12 @@ fn find_syntax<'a>(set: &'a SyntaxSet, path: &RelPath) -> &'a SyntaxReference {
     }
 }
 
+/// Pre-warms `syntect`'s compressed syntax and theme definitions on a background thread
+/// so the first opened file never pays cold deserialization latency.
+pub fn warm_syntax_assets() {
+    let _ = assets();
+}
+
 /// Highlights left and right lines of a [`TextDiff`] using `syntect` with explicit size
 /// and line-length guardrails (`FR-9`, `NFR-5`).
 pub fn highlight_text_diff(
@@ -137,6 +145,24 @@ pub fn highlight_text_diff(
     theme_kind: ThemeKind,
     options: &DiffOptions,
 ) -> HighlightedDiff {
+    let never_cancel = AtomicBool::new(false);
+    highlight_text_diff_cancellable(path, diff, theme_kind, options, &never_cancel)
+        .unwrap_or_default()
+}
+
+/// Cancellable variant of [`highlight_text_diff`] that checks `cancel` between lines
+/// and reuses identical leading unchanged lines between left and right sides.
+pub fn highlight_text_diff_cancellable(
+    path: &RelPath,
+    diff: &TextDiff,
+    theme_kind: ThemeKind,
+    options: &DiffOptions,
+    cancel: &AtomicBool,
+) -> Option<HighlightedDiff> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+
     let left_bytes: usize = diff
         .rows
         .iter()
@@ -149,12 +175,12 @@ pub fn highlight_text_diff(
         .sum();
 
     if left_bytes > options.max_syntax_bytes || right_bytes > options.max_syntax_bytes {
-        return HighlightedDiff {
+        return Some(HighlightedDiff {
             left_lines: Vec::new(),
             right_lines: Vec::new(),
             skipped_large_file: true,
             skipped_long_lines: false,
-        };
+        });
     }
 
     let assets = assets();
@@ -176,44 +202,87 @@ pub fn highlight_text_diff(
         .filter_map(|r| r.right.as_ref().map(|l| l.text.as_str()))
         .collect();
 
-    let left_lines = highlight_side(
-        &left_texts,
-        syntax,
-        theme,
-        &assets.syntax_set,
-        options.max_syntax_line_bytes,
-        &mut skipped_long,
-    );
-    let right_lines = highlight_side(
-        &right_texts,
-        syntax,
-        theme,
-        &assets.syntax_set,
-        options.max_syntax_line_bytes,
-        &mut skipped_long,
-    );
+    // Common unchanged prefix has identical parser state on both sides — highlight once!
+    let common_prefix = left_texts
+        .iter()
+        .zip(right_texts.iter())
+        .take_while(|(l, r)| l == r)
+        .count();
 
-    HighlightedDiff {
+    let highlighter = Highlighter::new(theme);
+    let mut shared_parse = ParseState::new(syntax);
+    let mut shared_hl = HighlightState::new(&highlighter, ScopeStack::new());
+
+    let prefix_spans = highlight_slice(
+        &left_texts[..common_prefix],
+        &mut shared_parse,
+        &mut shared_hl,
+        &highlighter,
+        &assets.syntax_set,
+        options.max_syntax_line_bytes,
+        &mut skipped_long,
+        cancel,
+    )?;
+
+    let mut left_parse = shared_parse.clone();
+    let mut left_hl = shared_hl.clone();
+    let mut right_parse = shared_parse;
+    let mut right_hl = shared_hl;
+
+    let mut left_lines = Vec::with_capacity(left_texts.len());
+    left_lines.extend(prefix_spans.iter().cloned());
+    let left_tail = highlight_slice(
+        &left_texts[common_prefix..],
+        &mut left_parse,
+        &mut left_hl,
+        &highlighter,
+        &assets.syntax_set,
+        options.max_syntax_line_bytes,
+        &mut skipped_long,
+        cancel,
+    )?;
+    left_lines.extend(left_tail);
+
+    let mut right_lines = Vec::with_capacity(right_texts.len());
+    right_lines.extend(prefix_spans);
+    let right_tail = highlight_slice(
+        &right_texts[common_prefix..],
+        &mut right_parse,
+        &mut right_hl,
+        &highlighter,
+        &assets.syntax_set,
+        options.max_syntax_line_bytes,
+        &mut skipped_long,
+        cancel,
+    )?;
+    right_lines.extend(right_tail);
+
+    Some(HighlightedDiff {
         left_lines,
         right_lines,
         skipped_large_file: false,
         skipped_long_lines: skipped_long,
-    }
+    })
 }
 
-fn highlight_side(
+#[allow(clippy::too_many_arguments)]
+fn highlight_slice(
     lines: &[&str],
-    syntax: &SyntaxReference,
-    theme: &Theme,
+    parse_state: &mut ParseState,
+    hl_state: &mut HighlightState,
+    highlighter: &Highlighter<'_>,
     syntax_set: &SyntaxSet,
     max_line_bytes: usize,
     skipped_long: &mut bool,
-) -> Vec<Vec<SyntaxSpan>> {
-    let mut highlighter = HighlightLines::new(syntax, theme);
+    cancel: &AtomicBool,
+) -> Option<Vec<Vec<SyntaxSpan>>> {
     let mut out = Vec::with_capacity(lines.len());
     let mut buf = String::new();
 
     for &line in lines {
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
         if line.len() > max_line_bytes {
             *skipped_long = true;
             out.push(Vec::new());
@@ -224,9 +293,9 @@ fn highlight_side(
         buf.push('\n');
 
         let mut spans = Vec::new();
-        if let Ok(regions) = highlighter.highlight_line(&buf, syntax_set) {
+        if let Ok(ops) = parse_state.parse_line(&buf, syntax_set) {
             let mut cursor = 0usize;
-            for (style, slice) in regions {
+            for (style, slice) in HighlightIterator::new(hl_state, &ops[..], &buf, highlighter) {
                 let slice_len = slice.len();
                 let start = cursor.min(line.len());
                 let end = (cursor + slice_len).min(line.len());
@@ -244,7 +313,7 @@ fn highlight_side(
         out.push(spans);
     }
 
-    out
+    Some(out)
 }
 
 /// Merges syntax, intraline, and search highlight spans into disjoint, sorted [`StyledRun`]s
@@ -414,5 +483,20 @@ mod tests {
         }
         assert!(runs.iter().any(|r| r.intraline && &line[r.range.clone()] == "🌍"));
         assert!(runs.iter().any(|r| r.active_search_match && &line[r.range.clone()] == "🚀"));
+    }
+
+    #[test]
+    fn cancellable_highlighter_aborts_immediately_when_cancelled() {
+        let left = b"fn a() {}\nfn b() {}\n";
+        let right = b"fn a() {}\nfn c() {}\n";
+        let opts = DiffOptions::default();
+        let FileDiffBody::Text(diff) = compute_file_diff(Some(left), Some(right), &opts) else {
+            panic!();
+        };
+        let cancel = AtomicBool::new(true);
+        assert!(
+            highlight_text_diff_cancellable(&RelPath::new("x.rs"), &diff, ThemeKind::Dark, &opts, &cancel)
+                .is_none()
+        );
     }
 }

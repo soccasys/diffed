@@ -21,7 +21,7 @@ pub use diff::{
 pub use fold::{DisplayRow, FoldProjection, FoldSegment};
 pub use highlight::{
     HighlightedDiff, RgbColor, SearchSpan, StyledRun, SyntaxSpan, ThemeKind, highlight_text_diff,
-    merge_styled_runs,
+    highlight_text_diff_cancellable, merge_styled_runs, warm_syntax_assets,
 };
 pub use review::{FileReviewStatus, ReviewProgress, ReviewState};
 pub use search::{DiffSearchState, SearchMatch, find_matches_in_line};

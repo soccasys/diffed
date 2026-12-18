@@ -1,6 +1,7 @@
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use diffed_core::{
@@ -8,8 +9,9 @@ use diffed_core::{
     DiffOptions, DiffSearchState, DiffSnapshot, DiffSource, DiffWatcher, DisplayRow,
     DisplayRowIndex, FileDiffBody, FileIdentity, FileReviewStatus, FoldProjection, GenerationId,
     GitDiffSource, HighlightedDiff, PendingScope, RangeSemantics, RangeViewMode, ReviewState, Side,
-    SideLine, ThemeKind, WatchSignal, WatchStatus, compute_file_diff, highlight_text_diff,
-    merge_styled_runs, open_source_for_target, parse_git_spec_target,
+    SideLine, ThemeKind, WatchSignal, WatchStatus, compute_file_diff,
+    highlight_text_diff_cancellable, merge_styled_runs, open_source_for_target,
+    parse_git_spec_target, warm_syntax_assets,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -169,6 +171,7 @@ pub struct WorkspaceView {
 
     // Active file diff state
     active_file: Option<ActiveFileState>,
+    highlight_cancel: Arc<AtomicBool>,
     diff_scroll: UniformListScrollHandle,
     horizontal_offset_chars: usize,
 
@@ -224,6 +227,7 @@ impl WorkspaceView {
             file_list_scroll: UniformListScrollHandle::new(),
 
             active_file: None,
+            highlight_cancel: Arc::new(AtomicBool::new(false)),
             diff_scroll: UniformListScrollHandle::new(),
             horizontal_offset_chars: 0,
 
@@ -240,6 +244,12 @@ impl WorkspaceView {
             picker_right_path: String::new(),
             picker_range_anchor: None,
         };
+
+        // Pre-warm syntect syntax/theme definitions off the UI thread at startup.
+        cx.background_spawn(async {
+            warm_syntax_assets();
+        })
+        .detach();
 
         if let Some(target) = config.initial_target {
             view.set_target(target, true, window, cx);
@@ -291,7 +301,7 @@ impl WorkspaceView {
             let body = build_file_diff_body(&content, &self.diff_options);
             let highlighted = match &body {
                 FileDiffBody::Text(td) => {
-                    highlight_text_diff(&entry.path, td, self.theme.kind, &self.diff_options)
+                    diffed_core::highlight_text_diff(&entry.path, td, self.theme.kind, &self.diff_options)
                 }
                 _ => HighlightedDiff::default(),
             };
@@ -447,6 +457,11 @@ impl WorkspaceView {
             None
         };
 
+        // Cancel any in-flight syntax highlighting job immediately.
+        self.highlight_cancel.store(true, Ordering::Relaxed);
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.highlight_cancel = cancel.clone();
+
         self.file_diff_gen = self.file_diff_gen.next();
         let gen_id = self.file_diff_gen;
         self.loading_file = true;
@@ -454,35 +469,64 @@ impl WorkspaceView {
         let theme_kind = self.theme.kind;
         cx.notify();
 
+        // Two-phase async loading:
+        // Phase 1 computes and renders the aligned diff immediately (~1-5 ms).
+        // Phase 2 fills in syntax highlighting asynchronously without blocking display.
         cx.spawn(async move |weak, cx| {
-            let computed = cx
+            let phase1 = cx
                 .background_spawn(async move {
                     let content = source.load_content(&entry);
                     let body = build_file_diff_body(&content, &opts);
-                    let highlighted = match &body {
-                        FileDiffBody::Text(td) => {
-                            highlight_text_diff(&entry.path, td, theme_kind, &opts)
-                        }
-                        _ => HighlightedDiff::default(),
-                    };
-                    (entry, body, highlighted)
+                    (entry, body)
                 })
                 .await;
 
-            let _ = weak.update(cx, |this, cx| {
-                // Core Invariant 7: Discard stale file diff completions.
-                if this.file_diff_gen != gen_id {
-                    return;
+            let (entry, body) = phase1;
+            let text_for_hl = match &body {
+                FileDiffBody::Text(td) => Some((entry.path.clone(), td.clone())),
+                _ => None,
+            };
+
+            let committed = weak
+                .update(cx, |this, cx| {
+                    // Core Invariant 7: Discard stale file diff completions.
+                    if this.file_diff_gen != gen_id {
+                        return false;
+                    }
+                    this.loading_file = false;
+                    this.apply_file_diff(entry, body, HighlightedDiff::default(), cx);
+                    if let Some(row) = anchor_row {
+                        this.diff_scroll.scroll_to_item(row, ScrollStrategy::Top);
+                    } else {
+                        this.diff_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    }
+                    true
+                })
+                .unwrap_or(false);
+
+            if !committed {
+                return;
+            }
+
+            if let Some((path, td)) = text_for_hl {
+                let highlighted = cx
+                    .background_spawn(async move {
+                        highlight_text_diff_cancellable(&path, &td, theme_kind, &opts, &cancel)
+                    })
+                    .await;
+
+                if let Some(hl) = highlighted {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.file_diff_gen != gen_id {
+                            return;
+                        }
+                        if let Some(af) = this.active_file.as_mut() {
+                            af.highlighted = hl;
+                            cx.notify();
+                        }
+                    });
                 }
-                this.loading_file = false;
-                let (entry, body, highlighted) = computed;
-                this.apply_file_diff(entry, body, highlighted, cx);
-                if let Some(row) = anchor_row {
-                    this.diff_scroll.scroll_to_item(row, ScrollStrategy::Top);
-                } else {
-                    this.diff_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                }
-            });
+            }
         })
         .detach();
     }

@@ -38,3 +38,21 @@ syntect = { version = "5.3", default-features = false, features = ["default-fanc
 tempfile = "3.27"
 thiserror = "2.0"
 time = { version = "0.3", features = ["formatting", "local-offset"] }
+
+[profile.dev.package.syntect]
+opt-level = 3
+
+[profile.dev.package.fancy-regex]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.imara-diff]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
