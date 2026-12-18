@@ -9,6 +9,7 @@ rust-version.workspace = true
 clap.workspace = true
 diffed-core = { path = "../diffed-core" }
 gpui.workspace = true
+gpui_platform.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

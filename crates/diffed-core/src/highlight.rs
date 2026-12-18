@@ -394,6 +394,7 @@ mod tests {
                 italic: false,
             },
         ];
+        #[allow(clippy::single_range_in_vec_init)]
         let intra = vec![13..17]; // "🌍"
         let search = vec![SearchSpan {
             range: 17..21, // "🚀"

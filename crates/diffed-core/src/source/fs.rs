@@ -174,10 +174,12 @@ fn build_file_pair_snapshot(
     })
 }
 
+type InspectedPath = (SideRef, Option<Vec<u8>>, Option<u32>);
+
 fn inspect_single_path(
     path: &Path,
     meta: Option<fs::Metadata>,
-) -> Result<(SideRef, Option<Vec<u8>>, Option<u32>), TargetError> {
+) -> Result<InspectedPath, TargetError> {
     let Some(meta) = meta else {
         return Ok((SideRef::Missing, None, None));
     };

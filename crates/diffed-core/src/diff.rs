@@ -512,9 +512,11 @@ pub fn compute_intraline_spans(left: &str, right: &str) -> (Vec<ByteSpan>, Vec<B
     if left == right {
         return (Vec::new(), Vec::new());
     }
+    #[allow(clippy::single_range_in_vec_init)]
     if left.is_empty() {
         return (Vec::new(), vec![0..right.len()]);
     }
+    #[allow(clippy::single_range_in_vec_init)]
     if right.is_empty() {
         return (vec![0..left.len()], Vec::new());
     }
