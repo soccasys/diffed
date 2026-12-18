@@ -27,6 +27,11 @@ use crate::cli::LaunchConfig;
 use crate::theme::{UiTheme, syntax_rgb_to_hsla};
 use crate::window_chrome::{apply_csd_outer_frame, render_client_titlebar_if_needed};
 
+/// Fixed uniform height for every row inside the virtualized diff `uniform_list`
+/// (both code rows and inline fold banners) so adjacent rows meet seamlessly with
+/// zero horizontal gaps.
+const DIFF_ROW_HEIGHT: f32 = 22.0;
+
 actions!(
     diffed,
     [
@@ -451,7 +456,7 @@ impl WorkspaceView {
         let anchor_row = if preserve_scroll {
             self.active_file.as_ref().map(|_| {
                 let top = self.diff_scroll.0.borrow().base_handle.offset().y;
-                ((-f32::from(top) / 22.0).max(0.0)) as usize
+                ((-f32::from(top) / DIFF_ROW_HEIGHT).max(0.0)) as usize
             })
         } else {
             None
@@ -2109,23 +2114,23 @@ impl WorkspaceView {
                 div()
                     .id(("fold-row", display_idx.0))
                     .w_full()
-                    .h(px(24.0))
+                    .h(px(DIFF_ROW_HEIGHT))
+                    .overflow_hidden()
                     .px(px(12.0))
                     .bg(t.toolbar_bg)
-                    .border_y_1()
+                    .border_b_1()
                     .border_color(t.border)
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .text_xs()
                     .text_color(t.text_muted)
                     .child(
-                        toolbar_button(
+                        fold_action_button(
                             SharedString::from(format!("fold-up-{segment_idx}")),
                             "↑ +20",
-                            false,
                             &t,
                         )
                         .on_mouse_down(
@@ -2139,10 +2144,9 @@ impl WorkspaceView {
                         ),
                     )
                     .child(
-                        toolbar_button(
+                        fold_action_button(
                             SharedString::from(format!("fold-all-{segment_idx}")),
                             &format!("Expand all ({hidden_lines} unchanged lines)"),
-                            false,
                             &t,
                         )
                         .on_mouse_down(
@@ -2156,10 +2160,9 @@ impl WorkspaceView {
                         ),
                     )
                     .child(
-                        toolbar_button(
+                        fold_action_button(
                             SharedString::from(format!("fold-dn-{segment_idx}")),
                             "↓ +20",
-                            false,
                             &t,
                         )
                         .on_mouse_down(
@@ -2221,7 +2224,8 @@ impl WorkspaceView {
 
         div()
             .w_full()
-            .h(px(22.0))
+            .h(px(DIFF_ROW_HEIGHT))
+            .overflow_hidden()
             .flex()
             .flex_row()
             .items_center()
@@ -2906,6 +2910,29 @@ fn char_offset_to_byte(s: &str, char_offset: usize) -> usize {
     s.char_indices()
         .nth(char_offset)
         .map_or(s.len(), |(idx, _)| idx)
+}
+
+fn fold_action_button(
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    t: &UiTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let hover = t.hover_bg;
+    div()
+        .id(id)
+        .h(px(18.0))
+        .px(px(7.0))
+        .rounded(px(3.0))
+        .bg(t.panel_bg)
+        .border_1()
+        .border_color(t.border)
+        .flex()
+        .items_center()
+        .text_xs()
+        .text_color(t.text_muted)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover).text_color(t.text))
+        .child(label.to_string())
 }
 
 fn toolbar_button(
