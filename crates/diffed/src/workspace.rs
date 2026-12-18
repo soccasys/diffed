@@ -727,7 +727,11 @@ impl WorkspaceView {
                 }
             }
             RangeViewMode::CommitStep(i) => {
-                ((i as isize + delta).clamp(0, (count - 1) as isize)) as usize
+                let target_idx = i as isize + delta;
+                if target_idx < 0 || target_idx >= count as isize {
+                    return;
+                }
+                target_idx as usize
             }
         };
         self.set_target(
@@ -1186,36 +1190,61 @@ impl WorkspaceView {
                                 )
                                 .child(
                                     toolbar_button("range-step", &step_label, !is_combined, &t)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.set_range_view_mode(
-                                                    RangeViewMode::CommitStep(0),
-                                                    window,
-                                                    cx,
-                                                )
-                                            }),
-                                        ),
+                                        .when(is_combined && total_commits > 0, |btn| {
+                                            btn.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.set_range_view_mode(
+                                                        RangeViewMode::CommitStep(0),
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }),
+                                            )
+                                        }),
                                 )
-                                .when(!is_combined && total_commits > 1, |inner| {
+                                .when(!is_combined && total_commits > 0, |inner| {
+                                    let step_idx = match view {
+                                        RangeViewMode::CommitStep(i) => i,
+                                        RangeViewMode::Combined => 0,
+                                    };
+                                    let has_prev = step_idx > 0;
+                                    let has_next = step_idx + 1 < total_commits;
+
                                     inner
                                         .child(
-                                            toolbar_button("range-prev", "‹", false, &t)
-                                                .on_mouse_down(
+                                            toolbar_button_enabled(
+                                                "range-prev",
+                                                "‹",
+                                                false,
+                                                has_prev,
+                                                &t,
+                                            )
+                                            .when(has_prev, |btn| {
+                                                btn.on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, window, cx| {
                                                         this.step_range_commit(-1, window, cx)
                                                     }),
-                                                ),
+                                                )
+                                            }),
                                         )
                                         .child(
-                                            toolbar_button("range-next", "›", false, &t)
-                                                .on_mouse_down(
+                                            toolbar_button_enabled(
+                                                "range-next",
+                                                "›",
+                                                false,
+                                                has_next,
+                                                &t,
+                                            )
+                                            .when(has_next, |btn| {
+                                                btn.on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, window, cx| {
                                                         this.step_range_commit(1, window, cx)
                                                     }),
-                                                ),
+                                                )
+                                            }),
                                         )
                                 }),
                         )
@@ -2941,16 +2970,37 @@ fn toolbar_button(
     active: bool,
     t: &UiTheme,
 ) -> gpui::Stateful<gpui::Div> {
+    toolbar_button_enabled(id, label, active, true, t)
+}
+
+fn toolbar_button_enabled(
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    t: &UiTheme,
+) -> gpui::Stateful<gpui::Div> {
     let hover = t.hover_bg;
-    div()
+    let base = div()
         .id(id)
         .px(px(8.0))
         .py(px(3.0))
         .rounded(px(4.0))
-        .bg(if active { t.accent_bg } else { t.panel_bg })
         .border_1()
+        .text_xs();
+
+    if !enabled {
+        return base
+            .bg(t.toolbar_bg)
+            .border_color(t.border)
+            .text_color(t.text_dim)
+            .opacity(0.45)
+            .cursor_default()
+            .child(label.to_string());
+    }
+
+    base.bg(if active { t.accent_bg } else { t.panel_bg })
         .border_color(if active { t.accent } else { t.border })
-        .text_xs()
         .text_color(if active { t.accent } else { t.text })
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
