@@ -25,8 +25,14 @@ fn main() {
             register_keybindings(cx);
 
             let options = main_window_options(&initial_title, cx);
-            cx.open_window(options, move |window, cx| {
+            let opening = cx.open_window(options, move |window, cx| {
                 cx.new(|cx| WorkspaceView::new(config, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(err) = opening.await {
+                    eprintln!("diffed: failed to open window: {err:#}");
+                    let _ = cx.update(|cx| cx.quit());
+                }
             })
             .detach();
             cx.activate(true);

@@ -29,7 +29,7 @@ gix = { version = "0.91", default-features = false, features = [
     "parallel",
 ] }
 gpui = "0.3"
-gpui_platform = "0.3"
+gpui_platform = { version = "0.3", features = ["wayland", "x11", "font-kit"] }
 ignore = "0.4"
 imara-diff = "0.2"
 notify = "9.0"

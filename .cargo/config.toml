@@ -1,0 +1,4 @@
+[env]
+# Load libfontconfig.so.1 dynamically at runtime on Linux instead of requiring
+# fontconfig development headers (.pc) at build time.
+RUST_FONTCONFIG_DLOPEN = "1"
