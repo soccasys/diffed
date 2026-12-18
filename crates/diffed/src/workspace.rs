@@ -592,13 +592,18 @@ impl WorkspaceView {
             .horizontal_offset_chars
             .min(max_line_chars.saturating_sub(20));
 
+        let initial_hunk = match &body {
+            FileDiffBody::Text(td) if !td.hunks.is_empty() => Some(0),
+            _ => None,
+        };
+
         self.active_file = Some(ActiveFileState {
             entry,
             body,
             highlighted,
             fold,
             search,
-            active_hunk_index: None,
+            active_hunk_index: initial_hunk,
             max_line_chars,
         });
         cx.notify();
@@ -703,9 +708,14 @@ impl WorkspaceView {
         if td.hunks.is_empty() {
             return;
         }
-        let len = td.hunks.len() as isize;
         let next_idx = match af.active_hunk_index {
-            Some(i) => ((i as isize + delta).rem_euclid(len)) as usize,
+            Some(i) => {
+                let target = i as isize + delta;
+                if target < 0 || target >= td.hunks.len() as isize {
+                    return;
+                }
+                target as usize
+            }
             None => {
                 if delta >= 0 {
                     0
@@ -721,6 +731,22 @@ impl WorkspaceView {
                 .scroll_to_item(disp.0, ScrollStrategy::Center);
         }
         cx.notify();
+    }
+
+    /// Focuses the hunk containing `aligned_row`, if any, when clicked by the user.
+    fn focus_hunk_at_row(&mut self, aligned_row: AlignedRowIndex, cx: &mut Context<Self>) {
+        let Some(af) = self.active_file.as_mut() else {
+            return;
+        };
+        let FileDiffBody::Text(td) = &af.body else {
+            return;
+        };
+        if let Some(hunk_idx) = hunk_index_for_row(&td.hunks, aligned_row)
+            && af.active_hunk_index != Some(hunk_idx)
+        {
+            af.active_hunk_index = Some(hunk_idx);
+            cx.notify();
+        }
     }
 
     fn jump_hunk_edge(&mut self, first: bool, cx: &mut Context<Self>) {
@@ -2344,8 +2370,13 @@ impl WorkspaceView {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
-                            // Subtle borderless hunk stepper
+                            // Subtle borderless hunk stepper (boundary-aware, matching commit nav)
                             .when(hunk_count > 0, |el| {
+                                let has_prev_hunk = af.active_hunk_index.is_some_and(|i| i > 0);
+                                let has_next_hunk = af
+                                    .active_hunk_index
+                                    .map_or(hunk_count > 0, |i| i + 1 < hunk_count);
+
                                 el.child(
                                     div()
                                         .flex()
@@ -2353,13 +2384,20 @@ impl WorkspaceView {
                                         .items_center()
                                         .gap(px(2.0))
                                         .child(
-                                            compact_nav_arrow("btn-prev-hunk", "↑", true, &t)
-                                                .on_mouse_down(
+                                            compact_nav_arrow(
+                                                "btn-prev-hunk",
+                                                "↑",
+                                                has_prev_hunk,
+                                                &t,
+                                            )
+                                            .when(has_prev_hunk, |btn| {
+                                                btn.on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
                                                         this.jump_hunk(-1, cx)
                                                     }),
-                                                ),
+                                                )
+                                            }),
                                         )
                                         .child(
                                             div()
@@ -2369,13 +2407,20 @@ impl WorkspaceView {
                                                 .child(hunk_label),
                                         )
                                         .child(
-                                            compact_nav_arrow("btn-next-hunk", "↓", true, &t)
-                                                .on_mouse_down(
+                                            compact_nav_arrow(
+                                                "btn-next-hunk",
+                                                "↓",
+                                                has_next_hunk,
+                                                &t,
+                                            )
+                                            .when(has_next_hunk, |btn| {
+                                                btn.on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
                                                         this.jump_hunk(1, cx)
                                                     }),
-                                                ),
+                                                )
+                                            }),
                                         ),
                                 )
                             })
@@ -2714,7 +2759,12 @@ impl WorkspaceView {
                                     .track_scroll(&self.diff_scroll),
                                 ),
                             )
-                            .child(self.render_overview_bar(overview_bands, total_aligned, cx)),
+                            .child(self.render_overview_bar(
+                                overview_bands,
+                                total_aligned,
+                                af.active_hunk_index,
+                                cx,
+                            )),
                     )
                     .when(show_hscroll, |el| {
                         el.child(self.render_horizontal_scrollbar(max_line_chars, cx))
@@ -2937,14 +2987,39 @@ impl WorkspaceView {
             ),
             DisplayRow::Aligned(aligned_idx) => {
                 let aligned = td.rows.get(aligned_idx.0)?;
-                Some(self.render_aligned_row(aligned, af).into_any_element())
+                let active_hunk = af
+                    .active_hunk_index
+                    .and_then(|idx| td.hunks.get(idx));
+                let active_hunk_pos = active_hunk.and_then(|h| {
+                    let start = h.start_row.0;
+                    let end = h.end_row();
+                    if aligned_idx.0 >= start && aligned_idx.0 < end {
+                        Some((aligned_idx.0 == start, aligned_idx.0 + 1 == end))
+                    } else {
+                        None
+                    }
+                });
+                Some(
+                    self.render_aligned_row(aligned, af, active_hunk_pos, cx)
+                        .into_any_element(),
+                )
             }
         }
     }
 
-    fn render_aligned_row(&self, row: &AlignedRow, af: &ActiveFileState) -> impl IntoElement {
+    fn render_aligned_row(
+        &self,
+        row: &AlignedRow,
+        af: &ActiveFileState,
+        active_hunk_pos: Option<(bool, bool)>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let t = self.theme;
         let (left_sign, right_sign) = row.kind.gutter_markers();
+        let is_active_hunk = active_hunk_pos.is_some();
+        let is_first_active = active_hunk_pos.is_some_and(|(first, _)| first);
+        let is_last_active = active_hunk_pos.is_some_and(|(_, last)| last);
+        let aligned_idx = row.index;
 
         let left_bg = match (&row.left, row.kind) {
             (None, _) => t.row_filler_bg,
@@ -2965,6 +3040,7 @@ impl WorkspaceView {
             row.index,
             left_sign,
             left_bg,
+            is_active_hunk,
             af,
             &t,
             self.horizontal_offset_chars,
@@ -2975,21 +3051,62 @@ impl WorkspaceView {
             row.index,
             right_sign,
             right_bg,
+            is_active_hunk,
             af,
             &t,
             self.horizontal_offset_chars,
         );
 
+        let rail_bg = if is_active_hunk { t.accent } else { left_bg };
+        let divider_bg = if is_active_hunk { t.accent } else { t.border };
+
         div()
+            .id(("diff-row", aligned_idx.0))
             .w_full()
             .h(px(DIFF_ROW_HEIGHT))
+            .relative()
             .overflow_hidden()
             .flex()
             .flex_row()
             .items_center()
+            .when(row.kind != AlignedRowKind::Unchanged, |el| {
+                el.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.focus_hunk_at_row(aligned_idx, cx);
+                    }),
+                )
+            })
+            // 3 px active hunk left rail (reserved on all rows to keep text alignment rock-solid)
+            .child(div().w(px(3.0)).h_full().flex_shrink_0().bg(rail_bg))
             .child(left_cell)
-            .child(div().w(px(1.0)).h_full().bg(t.border))
+            .child(div().w(px(1.0)).h_full().bg(divider_bg))
             .child(right_cell)
+            // Subtle 1 px top/bottom frame around the active hunk (absolute overlay -> zero height shift)
+            .when(is_first_active, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.0))
+                        .bg(t.accent)
+                        .opacity(0.6),
+                )
+            })
+            .when(is_last_active, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(1.0))
+                        .bg(t.accent)
+                        .opacity(0.6),
+                )
+            })
     }
 
     /// Custom-painted interactive vertical overview change bar (`FR-10`).
@@ -2997,6 +3114,7 @@ impl WorkspaceView {
         &self,
         bands: Vec<diffed_core::OverviewBand>,
         total_aligned: usize,
+        active_hunk_index: Option<usize>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let t = self.theme;
@@ -3005,6 +3123,7 @@ impl WorkspaceView {
         let c_add = t.gutter_added;
         let c_del = t.gutter_deleted;
         let c_mod = t.gutter_modified;
+        let c_accent = t.accent;
 
         div()
             .id("overview-change-bar")
@@ -3026,11 +3145,16 @@ impl WorkspaceView {
                     let target_row = AlignedRowIndex(
                         ((ratio * total_aligned as f32) as usize).min(total_aligned - 1),
                     );
-                    if let Some(af) = this.active_file.as_mut()
-                        && let Some(disp) = af.fold.aligned_to_display(target_row)
-                    {
-                        this.diff_scroll
-                            .scroll_to_item(disp.0, ScrollStrategy::Center);
+                    if let Some(af) = this.active_file.as_mut() {
+                        if let FileDiffBody::Text(td) = &af.body
+                            && let Some(h_idx) = hunk_index_for_row(&td.hunks, target_row)
+                        {
+                            af.active_hunk_index = Some(h_idx);
+                        }
+                        if let Some(disp) = af.fold.aligned_to_display(target_row) {
+                            this.diff_scroll
+                                .scroll_to_item(disp.0, ScrollStrategy::Center);
+                        }
                     }
                     cx.notify();
                 }),
@@ -3041,7 +3165,7 @@ impl WorkspaceView {
                     move |bounds: Bounds<Pixels>, _, window, _cx| {
                         let h = f32::from(bounds.size.height);
                         let w = f32::from(bounds.size.width);
-                        for band in &bands {
+                        for (ix, band) in bands.iter().enumerate() {
                             let y0 = f32::from(bounds.origin.y) + band.start_ratio * h;
                             let band_h = ((band.end_ratio - band.start_ratio) * h).max(3.0);
                             let color = match band.kind {
@@ -3050,9 +3174,18 @@ impl WorkspaceView {
                                 AlignedRowKind::Modified => c_mod,
                                 AlignedRowKind::Unchanged => continue,
                             };
+                            let is_active = active_hunk_index == Some(ix);
+                            if is_active {
+                                // Full-width accent highlight behind the active hunk band.
+                                let active_quad = Bounds::new(
+                                    point(bounds.origin.x, px((y0 - 1.0).max(f32::from(bounds.origin.y)))),
+                                    size(px(w), px(band_h.max(5.0) + 2.0)),
+                                );
+                                window.paint_quad(fill(active_quad, c_accent));
+                            }
                             let quad_bounds = Bounds::new(
-                                point(px(f32::from(bounds.origin.x) + 2.0), px(y0)),
-                                size(px((w - 4.0).max(2.0)), px(band_h)),
+                                point(px(f32::from(bounds.origin.x) + 3.0), px(y0)),
+                                size(px((w - 6.0).max(2.0)), px(band_h)),
                             );
                             window.paint_quad(fill(quad_bounds, color));
                         }
@@ -3578,6 +3711,7 @@ fn render_side_cell(
     aligned_row: AlignedRowIndex,
     gutter_sign: &'static str,
     bg: gpui::Rgba,
+    is_active_hunk: bool,
     af: &ActiveFileState,
     t: &UiTheme,
     horiz_offset: usize,
@@ -3683,7 +3817,12 @@ fn render_side_cell(
                 .text_right()
                 .font_family(MONO_FONT_FAMILY)
                 .text_xs()
-                .text_color(t.text_dim)
+                .font_weight(if is_active_hunk {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if is_active_hunk { t.text } else { t.text_dim })
                 .child(line_no_text),
         )
         .child(
@@ -3886,6 +4025,17 @@ fn picker_input_box(
         })
 }
 
+/// Finds the index of the [`diffed_core::DiffHunk`] containing `aligned_row`, if any, in $O(\log H)$.
+fn hunk_index_for_row(hunks: &[diffed_core::DiffHunk], aligned_row: AlignedRowIndex) -> Option<usize> {
+    let idx = hunks.partition_point(|h| h.end_row() <= aligned_row.0);
+    let hunk = hunks.get(idx)?;
+    if aligned_row.0 >= hunk.start_row.0 && aligned_row.0 < hunk.end_row() {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
 /// Builds an inclusive comparison target from two indices in `recent_commits`
 /// (which are ordered newest-first). Clicking either order (`older` then `newer` or
 /// `newer` then `older`) selects `[older ..= newer]` inclusively via `older^..newer`.
@@ -4002,9 +4152,16 @@ mod tests {
             let first_id = view.selected_file_id.clone().unwrap();
             assert_eq!(first_id.path.as_str(), "a_demo.rs");
 
-            // Initially folded: row 40 is hidden inside a collapsed segment.
+            // Initially folded: row 40 is hidden inside a collapsed segment, and Hunk 1 is auto-focused.
             let af = view.active_file.as_ref().unwrap();
             assert!(af.fold.display_len() < 50);
+            assert_eq!(af.active_hunk_index, Some(0));
+
+            // Boundary-clamped hunk navigation stays on Hunk 1 when stepping past start or end.
+            view.jump_hunk(-1, cx);
+            assert_eq!(view.active_file.as_ref().unwrap().active_hunk_index, Some(0));
+            view.jump_hunk(1, cx);
+            assert_eq!(view.active_file.as_ref().unwrap().active_hunk_index, Some(0));
 
             // Search for needle inside the folded region -> auto-expands it (FR-15, Core Invariant 4).
             view.set_search_query("secret_needle".to_string(), cx);

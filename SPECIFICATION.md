@@ -69,7 +69,7 @@ Engineers conducting code reviews locally face an awkward split between two cate
 ### 3.3 Navigation, Search & Noise Controls
 
 - **FR-13 (Changed-File Explorer & Filtering):** For multi-file comparisons (Git and directory diffs), `diffed` must provide a navigable file list/tree showing each entry's status badge (added, modified, deleted, renamed, untracked, type-changed) and line-change counts (`+N / -M`), with instant filtering by path substring/glob and change status.
-- **FR-14 (Keyboard-First Navigation):** Users must be able to navigate entirely by keyboard: next/previous hunk, next/previous file, jump to first/last hunk, toggle file reviewed state, focus file filter, focus commit/target selector, and step next/previous commit in range mode.
+- **FR-14 (Keyboard-First Navigation & Active Hunk Indication):** Users must be able to navigate entirely by keyboard: next/previous hunk (auto-focusing Hunk 1 on file open, stopping at the first/last hunk with boundary-aware controls, and visually marking the active hunk across the diff rows and overview bar), next/previous file, jump to first/last hunk, toggle file reviewed state, focus file filter, focus commit/target selector, and step next/previous commit in range mode.
 - **FR-15 (In-Diff Text Search):** Users must be able to search for text within the active file diff (`Ctrl+F` / `Cmd+F`), highlighting all matches across left and right panes, showing current match index and total match count, and stepping forward/backward through matches. Jumping to a match inside a collapsed unchanged region must automatically expand that region.
 - **FR-16 (Diff Noise Controls):** Users must be able to toggle:
   - Whitespace handling (exact diff, ignore trailing/EOL whitespace, ignore all whitespace changes).
