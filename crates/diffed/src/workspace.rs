@@ -9,7 +9,7 @@ use diffed_core::{
     DiffOptions, DiffSearchState, DiffSnapshot, DiffSource, DiffWatcher, DisplayRow,
     DisplayRowIndex, FileDiffBody, FileIdentity, FileReviewStatus, FoldProjection, GenerationId,
     GitDiffSource, HighlightedDiff, PendingScope, RangeSemantics, RangeViewMode, ReviewState, Side,
-    SideLine, ThemeKind, WatchSignal, WatchStatus, compute_file_diff,
+    SideLine, ThemeKind, WatchSignal, WatchStatus, WhitespaceMode, compute_file_diff,
     highlight_text_diff_cancellable, merge_styled_runs, open_source_for_target,
     parse_git_spec_target, warm_syntax_assets,
 };
@@ -17,15 +17,17 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Bounds, Context, FocusHandle, Focusable, FontStyle, FontWeight,
     HighlightStyle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, Render, ScrollStrategy, SharedString, Styled as _,
-    StyledText, UniformListScrollHandle, Window, actions, canvas, div, fill, point, px, size,
-    uniform_list,
+    MouseDownEvent, ParentElement as _, Pixels, Render, ScrollDelta, ScrollEvent, ScrollStrategy,
+    SharedString, Styled as _, StyledText, UniformListScrollHandle, Window,
+    actions, canvas, div, fill, point, px, size, uniform_list,
 };
 
 use crate::assets::MONO_FONT_FAMILY;
 use crate::cli::LaunchConfig;
 use crate::theme::{UiTheme, syntax_rgb_to_hsla};
-use crate::window_chrome::{apply_csd_outer_frame, render_client_titlebar_if_needed};
+use crate::window_chrome::{
+    apply_csd_outer_frame, render_csd_window_controls, render_header_drag_spacer,
+};
 
 /// Fixed uniform height for every row inside the virtualized diff `uniform_list`
 /// (both code rows and inline fold banners) so adjacent rows meet seamlessly with
@@ -144,10 +146,12 @@ struct ActiveFileState {
     fold: FoldProjection,
     search: DiffSearchState,
     active_hunk_index: Option<usize>,
+    max_line_chars: usize,
 }
 
-/// Root GPUI view orchestrating comparison targets, file explorer, side-by-side diff canvas,
-/// overview change bar, in-diff search, target picker, live auto-reload, and session review state.
+/// Root GPUI view orchestrating comparison targets, commits + files sidebar, side-by-side
+/// diff canvas, overview change bar, synced horizontal scrollbar, View menu, in-diff search,
+/// target picker, live auto-reload, and guided session review progression.
 pub struct WorkspaceView {
     focus_handle: FocusHandle,
     theme: UiTheme,
@@ -182,6 +186,7 @@ pub struct WorkspaceView {
 
     // UI overlays & interactive inputs
     active_input: ActiveInput,
+    view_menu_open: bool,
     search_open: bool,
     search_query: String,
     search_case_sensitive: bool,
@@ -237,6 +242,7 @@ impl WorkspaceView {
             horizontal_offset_chars: 0,
 
             active_input: ActiveInput::None,
+            view_menu_open: false,
             search_open: false,
             search_query: String::new(),
             search_case_sensitive: false,
@@ -280,6 +286,7 @@ impl WorkspaceView {
         }
         self.commit_body_expanded = false;
         self.picker_open = false;
+        self.view_menu_open = false;
         self.active_input = ActiveInput::None;
         self.error_banner = None;
 
@@ -289,7 +296,7 @@ impl WorkspaceView {
         self.reload_snapshot(false, cx);
     }
 
-    /// Synchronously applies a pre-built snapshot and source (used by tests and direct reloads).
+    /// Synchronously applies a pre-built snapshot and source (used by headless GPUI tests).
     #[cfg(test)]
     pub fn load_target_blocking_for_test(
         &mut self,
@@ -305,9 +312,12 @@ impl WorkspaceView {
             let content = source.load_content(&entry);
             let body = build_file_diff_body(&content, &self.diff_options);
             let highlighted = match &body {
-                FileDiffBody::Text(td) => {
-                    diffed_core::highlight_text_diff(&entry.path, td, self.theme.kind, &self.diff_options)
-                }
+                FileDiffBody::Text(td) => diffed_core::highlight_text_diff(
+                    &entry.path,
+                    td,
+                    self.theme.kind,
+                    &self.diff_options,
+                ),
                 _ => HighlightedDiff::default(),
             };
             self.apply_file_diff(entry, body, highlighted, cx);
@@ -478,7 +488,7 @@ impl WorkspaceView {
         // Phase 1 computes and renders the aligned diff immediately (~1-5 ms).
         // Phase 2 fills in syntax highlighting asynchronously without blocking display.
         cx.spawn(async move |weak, cx| {
-            let phase1 = cx
+            let (entry, body) = cx
                 .background_spawn(async move {
                     let content = source.load_content(&entry);
                     let body = build_file_diff_body(&content, &opts);
@@ -486,7 +496,6 @@ impl WorkspaceView {
                 })
                 .await;
 
-            let (entry, body) = phase1;
             let text_for_hl = match &body {
                 FileDiffBody::Text(td) => Some((entry.path.clone(), td.clone())),
                 _ => None,
@@ -543,18 +552,30 @@ impl WorkspaceView {
         highlighted: HighlightedDiff,
         cx: &mut Context<Self>,
     ) {
-        let fold = match &body {
+        let (fold, max_line_chars) = match &body {
             FileDiffBody::Text(td) => {
                 entry.stats = Some(td.stats);
-                // Update stats on the matching snapshot entry too.
                 if let Some(snap) = self.snapshot.as_mut()
                     && let Some(e) = snap.entries.iter_mut().find(|e| e.id == entry.id)
                 {
                     e.stats = Some(td.stats);
                 }
-                FoldProjection::from_diff(td, self.diff_options.context_lines, self.fold_enabled)
+                let max_chars = td
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        let l = r.left.as_ref().map_or(0, |s| s.text.chars().count());
+                        let rt = r.right.as_ref().map_or(0, |s| s.text.chars().count());
+                        l.max(rt)
+                    })
+                    .max()
+                    .unwrap_or(0);
+                (
+                    FoldProjection::from_diff(td, self.diff_options.context_lines, self.fold_enabled),
+                    max_chars,
+                )
             }
-            _ => FoldProjection::unfolded(0),
+            _ => (FoldProjection::unfolded(0), 0),
         };
 
         let mut search = DiffSearchState {
@@ -566,6 +587,10 @@ impl WorkspaceView {
             search.recompute(td);
         }
 
+        self.horizontal_offset_chars = self
+            .horizontal_offset_chars
+            .min(max_line_chars.saturating_sub(20));
+
         self.active_file = Some(ActiveFileState {
             entry,
             body,
@@ -573,6 +598,7 @@ impl WorkspaceView {
             fold,
             search,
             active_hunk_index: None,
+            max_line_chars,
         });
         cx.notify();
     }
@@ -606,6 +632,30 @@ impl WorkspaceView {
             .entries
             .iter()
             .find(|e| &e.id == id)
+    }
+
+    /// Finds the next unreviewed (or changed-since-reviewed) file after `after_id` in the
+    /// current filtered list, wrapping around to the top if needed.
+    fn next_unreviewed_file_after(&self, after_id: &FileIdentity) -> Option<(usize, FileIdentity)> {
+        let entries = self.filtered_entries();
+        if entries.is_empty() {
+            return None;
+        }
+        let start = entries
+            .iter()
+            .position(|e| &e.id == after_id)
+            .map_or(0, |i| i + 1);
+
+        for offset in 0..entries.len() {
+            let ix = (start + offset) % entries.len();
+            let entry = entries[ix];
+            if &entry.id != after_id
+                && self.review_state.status(&entry.id) != FileReviewStatus::Reviewed
+            {
+                return Some((ix, entry.id.clone()));
+            }
+        }
+        None
     }
 
     fn select_file(&mut self, id: FileIdentity, cx: &mut Context<Self>) {
@@ -692,11 +742,25 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Toggles reviewed status on the active file. When transitioning to `Reviewed`,
+    /// automatically advances to the next unreviewed file for smooth inbox-style review.
     fn toggle_active_file_reviewed(&mut self, cx: &mut Context<Self>) {
-        if let Some(entry) = self.selected_entry().cloned() {
-            self.review_state.toggle_reviewed(entry.id, entry.digest);
-            cx.notify();
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        let next_status = self
+            .review_state
+            .toggle_reviewed(entry.id.clone(), entry.digest);
+
+        if next_status == FileReviewStatus::Reviewed
+            && let Some((ix, next_id)) = self.next_unreviewed_file_after(&entry.id)
+        {
+            self.select_file(next_id, cx);
+            self.file_list_scroll
+                .scroll_to_item(ix, ScrollStrategy::Center);
+            return;
         }
+        cx.notify();
     }
 
     fn step_range_commit(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
@@ -748,17 +812,25 @@ impl WorkspaceView {
         );
     }
 
-    fn set_range_view_mode(&mut self, mode: RangeViewMode, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_range_view_mode(
+        &mut self,
+        mode: RangeViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ComparisonTarget::GitRange {
             repo_root,
             base_spec,
             tip_spec,
             semantics,
-            ..
+            view,
         }) = self.target.clone()
         else {
             return;
         };
+        if view == mode {
+            return;
+        }
         self.set_target(
             ComparisonTarget::GitRange {
                 repo_root,
@@ -773,7 +845,12 @@ impl WorkspaceView {
         );
     }
 
-    fn set_pending_scope(&mut self, scope: PendingScope, window: &mut Window, cx: &mut Context<Self>) {
+    fn set_pending_scope(
+        &mut self,
+        scope: PendingScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(repo_root) = self.target.as_ref().and_then(|t| t.repo_root()).cloned() else {
             return;
         };
@@ -827,8 +904,26 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn set_whitespace_mode(&mut self, mode: WhitespaceMode, cx: &mut Context<Self>) {
+        if self.diff_options.whitespace == mode {
+            return;
+        }
+        self.diff_options.whitespace = mode;
+        if let Some(entry) = self.selected_entry().cloned() {
+            self.load_file_diff(entry, true, cx);
+        }
+        cx.notify();
+    }
+
     fn cycle_whitespace(&mut self, cx: &mut Context<Self>) {
-        self.diff_options.whitespace = self.diff_options.whitespace.next();
+        self.set_whitespace_mode(self.diff_options.whitespace.next(), cx);
+    }
+
+    fn set_theme(&mut self, kind: ThemeKind, cx: &mut Context<Self>) {
+        if self.theme.kind == kind {
+            return;
+        }
+        self.theme = UiTheme::for_kind(kind);
         if let Some(entry) = self.selected_entry().cloned() {
             self.load_file_diff(entry, true, cx);
         }
@@ -840,11 +935,42 @@ impl WorkspaceView {
             ThemeKind::Dark => ThemeKind::Light,
             ThemeKind::Light => ThemeKind::Dark,
         };
-        self.theme = UiTheme::for_kind(next);
-        if let Some(entry) = self.selected_entry().cloned() {
-            self.load_file_diff(entry, true, cx);
+        self.set_theme(next, cx);
+    }
+
+    fn pan_horizontal(&mut self, delta_chars: isize, cx: &mut Context<Self>) {
+        let max_offset = self
+            .active_file
+            .as_ref()
+            .map_or(0, |af| af.max_line_chars.saturating_sub(24));
+        let next = (self.horizontal_offset_chars as isize + delta_chars)
+            .clamp(0, max_offset as isize) as usize;
+        if next != self.horizontal_offset_chars {
+            self.horizontal_offset_chars = next;
+            cx.notify();
         }
-        cx.notify();
+    }
+
+    fn handle_diff_scroll_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Pixels(p) => (f32::from(p.x) / 8.0, f32::from(p.y) / 8.0),
+            ScrollDelta::Lines(p) => (p.x * 4.0, p.y * 4.0),
+        };
+
+        // Trackpad horizontal scroll or Shift + mouse wheel pans both panes horizontally.
+        if event.modifiers.shift && dy.abs() > 0.01 {
+            let delta = (-dy).round() as isize;
+            if delta != 0 {
+                self.pan_horizontal(delta, cx);
+                cx.stop_propagation();
+            }
+        } else if dx.abs() > dy.abs() && dx.abs() > 0.01 {
+            let delta = (-dx).round() as isize;
+            if delta != 0 {
+                self.pan_horizontal(delta, cx);
+                cx.stop_propagation();
+            }
+        }
     }
 
     /// Updates the in-diff search query and scrolls to the first match (auto-expanding folds).
@@ -891,6 +1017,7 @@ impl WorkspaceView {
     }
 
     fn open_target_picker(&mut self, cx: &mut Context<Self>) {
+        self.view_menu_open = false;
         self.picker_open = true;
         self.picker_range_anchor = None;
         self.active_input = ActiveInput::PickerGitSpec;
@@ -962,16 +1089,13 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.active_input == ActiveInput::None {
-            // Horizontal scroll shortcuts when not typing in an input.
             match event.keystroke.key.as_str() {
                 "right" if event.keystroke.modifiers.shift => {
-                    self.horizontal_offset_chars = self.horizontal_offset_chars.saturating_add(8);
-                    cx.notify();
+                    self.pan_horizontal(8, cx);
                     cx.stop_propagation();
                 }
                 "left" if event.keystroke.modifiers.shift => {
-                    self.horizontal_offset_chars = self.horizontal_offset_chars.saturating_sub(8);
-                    cx.notify();
+                    self.pan_horizontal(-8, cx);
                     cx.stop_propagation();
                 }
                 _ => {}
@@ -979,7 +1103,6 @@ impl WorkspaceView {
             return;
         }
 
-        // Ignore shortcuts with Ctrl/Cmd/Alt while typing so global actions still work.
         if event.keystroke.modifiers.control
             || event.keystroke.modifiers.platform
             || event.keystroke.modifiers.alt
@@ -1051,30 +1174,18 @@ impl WorkspaceView {
 
     // ---- Rendering helpers ----
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Single unified 38 px header bar combining brand/target breadcrumb, pending scope switch,
+    /// Wayland CSD drag area, review progress, Find, `View ▾` menu, and Wayland CSD window controls.
+    fn render_unified_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let title = self
             .target
             .as_ref()
             .map(|tgt| tgt.short_title())
-            .unwrap_or_else(|| "Select a comparison target...".to_string());
+            .unwrap_or_else(|| "Select target…".to_string());
 
         let pending_scope = match &self.target {
             Some(ComparisonTarget::GitPending { scope, .. }) => Some(*scope),
-            _ => None,
-        };
-        let is_dir_pair = matches!(&self.target, Some(ComparisonTarget::DirPair { .. }));
-        let show_identical = matches!(
-            &self.target,
-            Some(ComparisonTarget::DirPair {
-                show_identical: true,
-                ..
-            })
-        );
-        let range_info = match (&self.target, self.snapshot.as_ref().and_then(|s| s.commit_context.as_ref())) {
-            (Some(ComparisonTarget::GitRange { view, .. }), Some(ctx)) => {
-                Some((*view, ctx.range_commits.len()))
-            }
             _ => None,
         };
 
@@ -1083,31 +1194,50 @@ impl WorkspaceView {
             .as_ref()
             .map(|s| self.review_state.progress(s.entries.iter().map(|e| &e.id)))
             .unwrap_or_default();
+        let show_progress = progress.total > 0
+            && !self
+                .target
+                .as_ref()
+                .is_some_and(|tgt| tgt.is_single_file());
+        let all_done = progress.total > 0 && progress.reviewed == progress.total;
+
+        let has_non_default_view = self.diff_options.whitespace != WhitespaceMode::Exact
+            || !self.fold_enabled;
 
         div()
             .w_full()
-            .h(px(40.0))
-            .px(px(10.0))
+            .h(px(38.0))
+            .pl(px(12.0))
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .bg(t.toolbar_bg)
+            .bg(t.titlebar_bg)
             .border_b_1()
             .border_color(t.border)
             .child(
-                // Left cluster: Target switcher + scope / range controls
+                // Left: wordmark + target selector + optional pending scope segment
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(
-                        toolbar_button("btn-target", &format!("Target: {title}"), false, &t)
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.accent)
+                            .child("diffed"),
+                    )
+                    .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
+                    .child(
+                        ghost_button("btn-target", &format!("{title} ▾"), false, &t)
+                            .font_weight(FontWeight::MEDIUM)
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.open_target_picker(cx)),
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_target_picker(cx);
+                                }),
                             ),
                     )
                     .when_some(pending_scope, |el, active_scope| {
@@ -1116,9 +1246,14 @@ impl WorkspaceView {
                                 .flex()
                                 .flex_row()
                                 .items_center()
+                                .p(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(t.sidebar_bg)
+                                .border_1()
+                                .border_color(t.border)
                                 .gap(px(2.0))
                                 .child(
-                                    toolbar_button(
+                                    segment_pill(
                                         "scope-all",
                                         "All",
                                         active_scope == PendingScope::AllPending,
@@ -1127,12 +1262,17 @@ impl WorkspaceView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
-                                            this.set_pending_scope(PendingScope::AllPending, window, cx)
+                                            cx.stop_propagation();
+                                            this.set_pending_scope(
+                                                PendingScope::AllPending,
+                                                window,
+                                                cx,
+                                            )
                                         }),
                                     ),
                                 )
                                 .child(
-                                    toolbar_button(
+                                    segment_pill(
                                         "scope-unstaged",
                                         "Unstaged",
                                         active_scope == PendingScope::Unstaged,
@@ -1141,12 +1281,17 @@ impl WorkspaceView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
-                                            this.set_pending_scope(PendingScope::Unstaged, window, cx)
+                                            cx.stop_propagation();
+                                            this.set_pending_scope(
+                                                PendingScope::Unstaged,
+                                                window,
+                                                cx,
+                                            )
                                         }),
                                     ),
                                 )
                                 .child(
-                                    toolbar_button(
+                                    segment_pill(
                                         "scope-staged",
                                         "Staged",
                                         active_scope == PendingScope::Staged,
@@ -1155,147 +1300,62 @@ impl WorkspaceView {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
                                             this.set_pending_scope(PendingScope::Staged, window, cx)
                                         }),
                                     ),
                                 ),
                         )
-                    })
-                    .when_some(range_info, |el, (view, total_commits)| {
-                        let is_combined = matches!(view, RangeViewMode::Combined);
-                        let step_label = match view {
-                            RangeViewMode::Combined => format!("Step ({total_commits})"),
-                            RangeViewMode::CommitStep(i) => {
-                                format!("Commit {}/{total_commits}", i + 1)
-                            }
-                        };
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(3.0))
-                                .child(
-                                    toolbar_button("range-combined", "Combined", is_combined, &t)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.set_range_view_mode(
-                                                    RangeViewMode::Combined,
-                                                    window,
-                                                    cx,
-                                                )
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    toolbar_button("range-step", &step_label, !is_combined, &t)
-                                        .when(is_combined && total_commits > 0, |btn| {
-                                            btn.on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.set_range_view_mode(
-                                                        RangeViewMode::CommitStep(0),
-                                                        window,
-                                                        cx,
-                                                    )
-                                                }),
-                                            )
-                                        }),
-                                )
-                                .when(!is_combined && total_commits > 0, |inner| {
-                                    let step_idx = match view {
-                                        RangeViewMode::CommitStep(i) => i,
-                                        RangeViewMode::Combined => 0,
-                                    };
-                                    let has_prev = step_idx > 0;
-                                    let has_next = step_idx + 1 < total_commits;
-
-                                    inner
-                                        .child(
-                                            toolbar_button_enabled(
-                                                "range-prev",
-                                                "‹",
-                                                false,
-                                                has_prev,
-                                                &t,
-                                            )
-                                            .when(has_prev, |btn| {
-                                                btn.on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.step_range_commit(-1, window, cx)
-                                                    }),
-                                                )
-                                            }),
-                                        )
-                                        .child(
-                                            toolbar_button_enabled(
-                                                "range-next",
-                                                "›",
-                                                false,
-                                                has_next,
-                                                &t,
-                                            )
-                                            .when(has_next, |btn| {
-                                                btn.on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.step_range_commit(1, window, cx)
-                                                    }),
-                                                )
-                                            }),
-                                        )
-                                }),
-                        )
                     }),
             )
+            // Flexible draggable middle area for Wayland CSD
+            .child(render_header_drag_spacer(window))
             .child(
-                // Right cluster: Noise filters, review progress, theme, reload
+                // Right: calm review progress, Find, View ▾ popover trigger, and Wayland CSD controls
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
-                    .when(is_dir_pair, |el| {
+                    .h_full()
+                    .gap(px(4.0))
+                    .when(show_progress, |el| {
+                        let label = if progress.changed_since_reviewed > 0 {
+                            format!(
+                                "{}/{} reviewed • {} stale",
+                                progress.reviewed, progress.total, progress.changed_since_reviewed
+                            )
+                        } else if all_done {
+                            format!("✓ All {} reviewed", progress.total)
+                        } else {
+                            format!("{}/{} reviewed", progress.reviewed, progress.total)
+                        };
                         el.child(
-                            toolbar_button("btn-identical", "Identical", show_identical, &t)
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.toggle_show_identical(window, cx)
-                                    }),
-                                ),
+                            div()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .text_xs()
+                                .font_weight(if all_done {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if progress.changed_since_reviewed > 0 {
+                                    t.stale_fg
+                                } else if all_done {
+                                    t.reviewed_fg
+                                } else {
+                                    t.text_muted
+                                })
+                                .child(label),
                         )
                     })
                     .child(
-                        toolbar_button(
-                            "btn-ws",
-                            &format!("WS: {}", self.diff_options.whitespace.label()),
-                            self.diff_options.whitespace != diffed_core::WhitespaceMode::Exact,
-                            &t,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.cycle_whitespace(cx)),
-                        ),
-                    )
-                    .child(
-                        toolbar_button(
-                            "btn-fold",
-                            if self.fold_enabled { "Folded" } else { "Full" },
-                            self.fold_enabled,
-                            &t,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.toggle_fold(cx)),
-                        ),
-                    )
-                    .child(
-                        toolbar_button("btn-search", "Find", self.search_open, &t).on_mouse_down(
+                        ghost_button("btn-search", "Find", self.search_open, &t).on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.view_menu_open = false;
                                 this.search_open = !this.search_open;
                                 this.active_input = if this.search_open {
                                     ActiveInput::SearchQuery
@@ -1306,171 +1366,574 @@ impl WorkspaceView {
                             }),
                         ),
                     )
-                    .when(progress.total > 0 && !self.target.as_ref().is_some_and(|tgt| tgt.is_single_file()), |el| {
-                        let stale_suffix = if progress.changed_since_reviewed > 0 {
-                            format!(" • {} stale", progress.changed_since_reviewed)
-                        } else {
-                            String::new()
-                        };
-                        el.child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
-                                .bg(t.panel_bg)
-                                .border_1()
-                                .border_color(t.border)
-                                .text_xs()
-                                .text_color(if progress.changed_since_reviewed > 0 {
-                                    t.stale_fg
-                                } else if progress.reviewed == progress.total {
-                                    t.reviewed_fg
-                                } else {
-                                    t.text_muted
-                                })
-                                .child(format!(
-                                    "{}/{} reviewed{stale_suffix}",
-                                    progress.reviewed, progress.total
-                                )),
-                        )
-                    })
                     .child(
-                        toolbar_button(
-                            "btn-theme",
-                            match t.kind {
-                                ThemeKind::Dark => "Light",
-                                ThemeKind::Light => "Dark",
+                        ghost_button(
+                            "btn-view-menu",
+                            if has_non_default_view {
+                                "View • ▾"
+                            } else {
+                                "View ▾"
                             },
-                            false,
+                            self.view_menu_open,
                             &t,
                         )
+                        .mr(px(4.0))
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.toggle_theme(cx)),
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.view_menu_open = !this.view_menu_open;
+                                cx.notify();
+                            }),
                         ),
                     )
-                    .child(
-                        toolbar_button(
-                            "btn-reload",
-                            if self.loading_snapshot { "..." } else { "Reload" },
-                            false,
-                            &t,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| this.reload_snapshot(true, cx)),
-                        ),
-                    ),
+                    .when_some(render_csd_window_controls(&t, window), |el, ctrls| {
+                        el.child(ctrls)
+                    }),
             )
     }
 
-    fn render_commit_header(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let ctx = self.snapshot.as_ref()?.commit_context.as_ref()?;
+    /// Floating `View ▾` popover holding secondary settings (Whitespace, Folding, Identical, Theme, Reload).
+    fn render_view_menu_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let has_body = ctx
-            .active_commit
-            .as_ref()
-            .is_some_and(|c| !c.body.is_empty());
+        let is_dir_pair = matches!(&self.target, Some(ComparisonTarget::DirPair { .. }));
+        let show_identical = matches!(
+            &self.target,
+            Some(ComparisonTarget::DirPair {
+                show_identical: true,
+                ..
+            })
+        );
+        let ws = self.diff_options.whitespace;
 
-        Some(
-            div()
-                .w_full()
-                .px(px(12.0))
-                .py(px(6.0))
-                .bg(t.panel_bg)
-                .border_b_1()
-                .border_color(t.border)
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(t.text)
-                                .child(ctx.headline.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(10.0))
-                                .when_some(ctx.active_commit.as_ref(), |el, c| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(t.text_muted)
-                                            .child(format!("{} • {}", c.author, c.formatted_time)),
-                                    )
-                                })
-                                .when(has_body, |el| {
-                                    el.child(
-                                        toolbar_button(
-                                            "btn-commit-body",
-                                            if self.commit_body_expanded {
-                                                "Hide Message"
-                                            } else {
-                                                "Message"
-                                            },
-                                            self.commit_body_expanded,
+        div()
+            .id("view-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.view_menu_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("view-menu-card")
+                    .absolute()
+                    .top(px(40.0))
+                    .right(px(14.0))
+                    .w(px(250.0))
+                    .p(px(10.0))
+                    .rounded(px(7.0))
+                    .bg(t.elevated_bg)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Whitespace group
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .text_xs()
+                                    .text_color(t.text_dim)
+                                    .child("Whitespace")
+                                    .child("w"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(4.0))
+                                    .child(
+                                        segment_pill(
+                                            "vm-ws-exact",
+                                            "Exact",
+                                            ws == WhitespaceMode::Exact,
                                             &t,
                                         )
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
-                                                this.commit_body_expanded =
-                                                    !this.commit_body_expanded;
-                                                cx.notify();
+                                                this.set_whitespace_mode(WhitespaceMode::Exact, cx)
                                             }),
                                         ),
                                     )
-                                }),
-                        ),
-                )
-                .when(self.commit_body_expanded, |el| {
-                    if let Some(c) = &ctx.active_commit
-                        && !c.body.is_empty()
-                    {
+                                    .child(
+                                        segment_pill(
+                                            "vm-ws-eol",
+                                            "Ignore EOL",
+                                            ws == WhitespaceMode::IgnoreTrailingEol,
+                                            &t,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_whitespace_mode(
+                                                    WhitespaceMode::IgnoreTrailingEol,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segment_pill(
+                                            "vm-ws-all",
+                                            "Ignore All",
+                                            ws == WhitespaceMode::IgnoreAll,
+                                            &t,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_whitespace_mode(
+                                                    WhitespaceMode::IgnoreAll,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    // Context folding group
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .text_xs()
+                                    .text_color(t.text_dim)
+                                    .child("Unchanged Context")
+                                    .child("z"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(4.0))
+                                    .child(
+                                        segment_pill("vm-fold-on", "Folded", self.fold_enabled, &t)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    if !this.fold_enabled {
+                                                        this.toggle_fold(cx);
+                                                    }
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        segment_pill(
+                                            "vm-fold-off",
+                                            "Full File",
+                                            !self.fold_enabled,
+                                            &t,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                if this.fold_enabled {
+                                                    this.toggle_fold(cx);
+                                                }
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    // Theme group
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
+                                    .text_xs()
+                                    .text_color(t.text_dim)
+                                    .child("Theme")
+                                    .child("t"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(4.0))
+                                    .child(
+                                        segment_pill(
+                                            "vm-theme-dark",
+                                            "Dark",
+                                            t.kind == ThemeKind::Dark,
+                                            &t,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_theme(ThemeKind::Dark, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segment_pill(
+                                            "vm-theme-light",
+                                            "Light",
+                                            t.kind == ThemeKind::Light,
+                                            &t,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_theme(ThemeKind::Light, cx)
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    // Optional DirPair identical files toggle
+                    .when(is_dir_pair, |el| {
                         el.child(
                             div()
-                                .p(px(8.0))
-                                .rounded(px(4.0))
-                                .bg(t.sidebar_bg)
-                                .border_1()
+                                .pt(px(6.0))
+                                .border_t_1()
                                 .border_color(t.border)
-                                .font_family(MONO_FONT_FAMILY)
-                                .text_xs()
-                                .text_color(t.text_muted)
-                                .child(c.body.clone()),
+                                .child(
+                                    menu_action_row(
+                                        "vm-identical",
+                                        if show_identical {
+                                            "✓ Show Identical Files"
+                                        } else {
+                                            "Show Identical Files"
+                                        },
+                                        "",
+                                        &t,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.view_menu_open = false;
+                                            this.toggle_show_identical(window, cx);
+                                        }),
+                                    ),
+                                ),
                         )
-                    } else {
-                        el
-                    }
+                    })
+                    // Reload action
+                    .child(
+                        div()
+                            .pt(px(6.0))
+                            .border_t_1()
+                            .border_color(t.border)
+                            .child(
+                                menu_action_row("vm-reload", "Reload Diff", "F5", &t)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.view_menu_open = false;
+                                            this.reload_snapshot(true, cx);
+                                        }),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    /// Top sidebar section listing commits in a range (`All Changes` + every commit)
+    /// or active single-commit metadata, giving immediate visibility into branch structure.
+    fn render_commits_sidebar_section(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let ctx = self.snapshot.as_ref()?.commit_context.as_ref()?;
+        let t = self.theme;
+
+        let range_view = match &self.target {
+            Some(ComparisonTarget::GitRange { view, .. }) => Some(*view),
+            _ => None,
+        };
+
+        let is_range = range_view.is_some();
+        let total = ctx.range_commits.len();
+        let active_step = match range_view {
+            Some(RangeViewMode::CommitStep(i)) => Some(i),
+            _ => None,
+        };
+        let has_prev = active_step.is_some_and(|i| i > 0);
+        let has_next = active_step.is_some_and(|i| i + 1 < total);
+
+        let active_commit = ctx.active_commit.as_ref();
+
+        Some(
+            div()
+                .w_full()
+                .border_b_1()
+                .border_color(t.border)
+                .flex()
+                .flex_col()
+                .child(
+                    // Section header: COMMITS (N) + boundary-aware ‹ › steppers
+                    div()
+                        .h(px(28.0))
+                        .px(px(10.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_dim)
+                                .child(if is_range {
+                                    format!("COMMITS ({total})")
+                                } else {
+                                    "COMMIT".to_string()
+                                }),
+                        )
+                        .when(is_range && total > 0, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(
+                                        compact_nav_arrow("sb-prev-commit", "‹", has_prev, &t)
+                                            .when(has_prev, |btn| {
+                                                btn.on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.step_range_commit(-1, window, cx)
+                                                    }),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        compact_nav_arrow("sb-next-commit", "›", has_next, &t)
+                                            .when(has_next, |btn| {
+                                                btn.on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.step_range_commit(1, window, cx)
+                                                    }),
+                                                )
+                                            }),
+                                    ),
+                            )
+                        }),
+                )
+                // Range list: All Changes (Combined) + each commit
+                .when(is_range, |el| {
+                    let is_combined = matches!(range_view, Some(RangeViewMode::Combined));
+                    el.child(
+                        div()
+                            .max_h(px(195.0))
+                            .overflow_hidden()
+                            .pb(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .id("sb-commit-combined")
+                                    .w_full()
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .bg(if is_combined {
+                                        t.active_bg
+                                    } else {
+                                        t.sidebar_bg
+                                    })
+                                    .border_l_2()
+                                    .border_color(if is_combined {
+                                        t.accent
+                                    } else {
+                                        t.sidebar_bg
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(t.hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.set_range_view_mode(
+                                                RangeViewMode::Combined,
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if is_combined {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_combined { t.accent } else { t.text })
+                                            .child("All Changes (Combined)"),
+                                    ),
+                            )
+                            .children(ctx.range_commits.iter().enumerate().map(|(ix, commit)| {
+                                let selected = active_step == Some(ix);
+                                let short = commit.short_id.clone();
+                                let subj = commit.subject.clone();
+                                div()
+                                    .id(("sb-commit-item", ix))
+                                    .w_full()
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .bg(if selected { t.active_bg } else { t.sidebar_bg })
+                                    .border_l_2()
+                                    .border_color(if selected { t.accent } else { t.sidebar_bg })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(t.hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.set_range_view_mode(
+                                                RangeViewMode::CommitStep(ix),
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_xs()
+                                            .text_color(if selected { t.accent } else { t.text_dim })
+                                            .child(short),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .text_color(if selected { t.text } else { t.text_muted })
+                                            .child(subj),
+                                    )
+                            })),
+                    )
+                })
+                // Compact metadata for active commit (author, date, optional message body toggle)
+                .when_some(active_commit, |el, commit| {
+                    let has_body = !commit.body.is_empty();
+                    el.child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .bg(t.panel_bg)
+                            .border_t_1()
+                            .border_color(t.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text)
+                                    .child(commit.subject.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_xs()
+                                            .text_color(t.text_dim)
+                                            .child(format!(
+                                                "{} • {}",
+                                                commit.author, commit.formatted_time
+                                            )),
+                                    )
+                                    .when(has_body, |inner| {
+                                        inner.child(
+                                            div()
+                                                .id("sb-toggle-msg")
+                                                .flex_shrink_0()
+                                                .text_xs()
+                                                .text_color(t.accent)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.commit_body_expanded =
+                                                            !this.commit_body_expanded;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(if self.commit_body_expanded {
+                                                    "Hide"
+                                                } else {
+                                                    "Notes"
+                                                }),
+                                        )
+                                    }),
+                            )
+                            .when(self.commit_body_expanded && has_body, |inner| {
+                                inner.child(
+                                    div()
+                                        .mt(px(4.0))
+                                        .p(px(6.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.sidebar_bg)
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_xs()
+                                        .text_color(t.text_muted)
+                                        .child(commit.body.clone()),
+                                )
+                            }),
+                    )
                 }),
         )
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let filtered: Vec<ChangedFileEntry> = self.filtered_entries().into_iter().cloned().collect();
+        let filtered: Vec<ChangedFileEntry> =
+            self.filtered_entries().into_iter().cloned().collect();
         let count = filtered.len();
         let filter_active = self.active_input == ActiveInput::FileFilter;
         let filter_display = if self.file_filter.is_empty() {
-            "Filter files (Ctrl+L)...".to_string()
+            "Filter files…".to_string()
         } else {
             self.file_filter.clone()
         };
 
         div()
-            .w(px(280.0))
+            .w(px(290.0))
             .flex_shrink_0()
             .h_full()
             .bg(t.sidebar_bg)
@@ -1478,10 +1941,15 @@ impl WorkspaceView {
             .border_color(t.border)
             .flex()
             .flex_col()
+            .when_some(self.render_commits_sidebar_section(cx), |el, sec| {
+                el.child(sec)
+            })
+            // FILES section header + filter
             .child(
-                // Filter header
                 div()
-                    .p(px(8.0))
+                    .px(px(10.0))
+                    .pt(px(8.0))
+                    .pb(px(6.0))
                     .border_b_1()
                     .border_color(t.border)
                     .flex()
@@ -1489,10 +1957,56 @@ impl WorkspaceView {
                     .gap(px(6.0))
                     .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_dim)
+                                    .child(format!("FILES ({count})")),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-hide-reviewed")
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .text_xs()
+                                    .text_color(if self.hide_reviewed {
+                                        t.accent
+                                    } else {
+                                        t.text_dim
+                                    })
+                                    .bg(if self.hide_reviewed {
+                                        t.accent_bg
+                                    } else {
+                                        t.sidebar_bg
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(t.hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.hide_reviewed = !this.hide_reviewed;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if self.hide_reviewed {
+                                        "Unreviewed only"
+                                    } else {
+                                        "Hide reviewed"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
                             .id("file-filter-input")
                             .w_full()
-                            .h(px(26.0))
-                            .px(px(8.0))
+                            .h(px(24.0))
+                            .px(px(7.0))
                             .rounded(px(4.0))
                             .bg(t.panel_bg)
                             .border_1()
@@ -1513,31 +2027,9 @@ impl WorkspaceView {
                                 }),
                             )
                             .child(filter_display),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(t.text_dim)
-                                    .child(format!("{count} file{}", if count == 1 { "" } else { "s" })),
-                            )
-                            .child(
-                                toolbar_button("btn-hide-reviewed", "Hide Reviewed", self.hide_reviewed, &t)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.hide_reviewed = !this.hide_reviewed;
-                                            cx.notify();
-                                        }),
-                                    ),
-                            ),
                     ),
             )
+            // Virtualized file list
             .child(
                 div().flex_1().w_full().overflow_hidden().child(
                     uniform_list(
@@ -1584,6 +2076,13 @@ impl WorkspaceView {
                                         } else {
                                             t.sidebar_bg
                                         })
+                                        .border_l_2()
+                                        .border_color(if is_selected {
+                                            t.accent
+                                        } else {
+                                            t.sidebar_bg
+                                        })
+                                        .cursor_pointer()
                                         .hover(move |s| s.bg(t.hover_bg))
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -1594,8 +2093,9 @@ impl WorkspaceView {
                                         .child(
                                             div()
                                                 .id(("rev-toggle", ix))
-                                                .w(px(18.0))
-                                                .h(px(18.0))
+                                                .w(px(16.0))
+                                                .h(px(16.0))
+                                                .flex_shrink_0()
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
@@ -1606,8 +2106,10 @@ impl WorkspaceView {
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        this.review_state
-                                                            .toggle_reviewed(entry_id_rev.clone(), digest);
+                                                        this.review_state.toggle_reviewed(
+                                                            entry_id_rev.clone(),
+                                                            digest,
+                                                        );
                                                         cx.notify();
                                                     }),
                                                 )
@@ -1615,7 +2117,8 @@ impl WorkspaceView {
                                         )
                                         .child(
                                             div()
-                                                .w(px(14.0))
+                                                .w(px(12.0))
+                                                .flex_shrink_0()
                                                 .text_xs()
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(badge_color)
@@ -1624,19 +2127,24 @@ impl WorkspaceView {
                                         .child(
                                             div()
                                                 .flex_1()
+                                                .min_w_0()
+                                                .pr(px(4.0))
                                                 .overflow_hidden()
                                                 .whitespace_nowrap()
                                                 .text_xs()
-                                                .text_color(if rev_status == FileReviewStatus::Reviewed {
-                                                    t.text_dim
-                                                } else {
-                                                    t.text
-                                                })
+                                                .text_color(
+                                                    if rev_status == FileReviewStatus::Reviewed {
+                                                        t.text_dim
+                                                    } else {
+                                                        t.text
+                                                    },
+                                                )
                                                 .child(label),
                                         )
                                         .when_some(entry.stats, |el, st| {
                                             el.child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .flex()
                                                     .flex_row()
                                                     .gap(px(3.0))
@@ -1667,7 +2175,7 @@ impl WorkspaceView {
         let t = self.theme;
         let Some(af) = &self.active_file else {
             let empty_msg = if self.loading_snapshot || self.loading_file {
-                "Loading diff..."
+                "Loading diff…"
             } else if self.snapshot.as_ref().is_some_and(|s| s.entries.is_empty()) {
                 "No differences found for this target."
             } else {
@@ -1688,11 +2196,35 @@ impl WorkspaceView {
 
         let entry = &af.entry;
         let rev_status = self.review_state.status(&entry.id);
-        let entry_id_hdr = entry.id.clone();
-        let entry_digest_hdr = entry.digest;
+        let is_single_file = self
+            .target
+            .as_ref()
+            .is_some_and(|tgt| tgt.is_single_file());
+        let has_more_unreviewed = self.next_unreviewed_file_after(&entry.id).is_some();
+
+        // Check if all files in this stepped commit are reviewed and a next commit exists.
+        let can_advance_commit = match (&self.target, self.snapshot.as_ref()) {
+            (
+                Some(ComparisonTarget::GitRange {
+                    view: RangeViewMode::CommitStep(idx),
+                    ..
+                }),
+                Some(snap),
+            ) => {
+                let total_commits = snap
+                    .commit_context
+                    .as_ref()
+                    .map_or(0, |c| c.range_commits.len());
+                let prog = self
+                    .review_state
+                    .progress(snap.entries.iter().map(|e| &e.id));
+                prog.total > 0 && prog.reviewed == prog.total && (*idx + 1 < total_commits)
+            }
+            _ => false,
+        };
 
         let header_title = match (&entry.old_path, entry.similarity_pct) {
-            (Some(old), Some(pct)) => format!("{} → {} ({pct}% similar)", old, entry.path),
+            (Some(old), Some(pct)) => format!("{} → {} ({pct}%)", old, entry.path),
             (Some(old), None) => format!("{} → {}", old, entry.path),
             _ => entry.path.as_str().to_string(),
         };
@@ -1721,16 +2253,21 @@ impl WorkspaceView {
             FileDiffBody::Text(td) => td.hunks.len(),
             _ => 0,
         };
+        let hunk_label = match af.active_hunk_index {
+            Some(i) if hunk_count > 0 => format!("Hunk {}/{}", i + 1, hunk_count),
+            _ => format!("{hunk_count} hunk{}", if hunk_count == 1 { "" } else { "s" }),
+        };
 
         div()
             .flex_1()
+            .min_w_0()
             .h_full()
             .bg(t.panel_bg)
             .flex()
             .flex_col()
             .overflow_hidden()
             .child(
-                // Active file header bar
+                // Focused file action header (single focal CTA: Mark Reviewed →)
                 div()
                     .w_full()
                     .h(px(34.0))
@@ -1742,22 +2279,28 @@ impl WorkspaceView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(t.status_color(entry.status))
-                                    .child(entry.status.label()),
+                                    .child(entry.status.badge()),
                             )
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
                                     .font_family(MONO_FONT_FAMILY)
                                     .text_xs()
                                     .text_color(t.text)
@@ -1766,6 +2309,7 @@ impl WorkspaceView {
                             .when_some(mode_note, |el, note| {
                                 el.child(
                                     div()
+                                        .flex_shrink_0()
                                         .text_xs()
                                         .text_color(t.badge_renamed)
                                         .child(note),
@@ -1774,6 +2318,7 @@ impl WorkspaceView {
                             .when_some(entry.stats, |el, st| {
                                 el.child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .flex_row()
                                         .gap(px(4.0))
@@ -1793,53 +2338,89 @@ impl WorkspaceView {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
+                            // Subtle borderless hunk stepper
                             .when(hunk_count > 0, |el| {
                                 el.child(
                                     div()
-                                        .text_xs()
-                                        .text_color(t.text_dim)
-                                        .child(format!("{hunk_count} hunks")),
-                                )
-                                .child(
-                                    toolbar_button("btn-prev-hunk", "↑ Hunk", false, &t)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| this.jump_hunk(-1, cx)),
-                                        ),
-                                )
-                                .child(
-                                    toolbar_button("btn-next-hunk", "↓ Hunk", false, &t)
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| this.jump_hunk(1, cx)),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .child(
+                                            compact_nav_arrow("btn-prev-hunk", "↑", true, &t)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.jump_hunk(-1, cx)
+                                                    }),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(4.0))
+                                                .text_xs()
+                                                .text_color(t.text_muted)
+                                                .child(hunk_label),
+                                        )
+                                        .child(
+                                            compact_nav_arrow("btn-next-hunk", "↓", true, &t)
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.jump_hunk(1, cx)
+                                                    }),
+                                                ),
                                         ),
                                 )
                             })
-                            .when(!self.target.as_ref().is_some_and(|tgt| tgt.is_single_file()), |el| {
-                                let label = match rev_status {
-                                    FileReviewStatus::Reviewed => "✓ Reviewed",
-                                    FileReviewStatus::ChangedSinceReviewed => "! Changed — Mark Reviewed",
-                                    FileReviewStatus::Unreviewed => "Mark Reviewed",
+                            // Primary review action CTA
+                            .when(!is_single_file, |el| {
+                                let (label, is_primary) = match rev_status {
+                                    FileReviewStatus::Reviewed => ("✓ Reviewed", false),
+                                    FileReviewStatus::ChangedSinceReviewed => (
+                                        if has_more_unreviewed {
+                                            "Re-verify & Next →"
+                                        } else {
+                                            "Mark Re-verified"
+                                        },
+                                        true,
+                                    ),
+                                    FileReviewStatus::Unreviewed => (
+                                        if has_more_unreviewed {
+                                            "Mark Reviewed →"
+                                        } else {
+                                            "Mark Reviewed"
+                                        },
+                                        true,
+                                    ),
                                 };
                                 el.child(
-                                    toolbar_button(
-                                        "btn-mark-reviewed",
-                                        label,
-                                        rev_status == FileReviewStatus::Reviewed,
+                                    primary_review_button("btn-mark-reviewed", label, is_primary, &t)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.toggle_active_file_reviewed(cx)
+                                            }),
+                                        ),
+                                )
+                            })
+                            .when(can_advance_commit, |el| {
+                                el.child(
+                                    primary_review_button(
+                                        "btn-next-commit-cta",
+                                        "Next Commit →",
+                                        true,
                                         &t,
                                     )
                                     .on_mouse_down(
                                         MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            this.review_state.toggle_reviewed(
-                                                entry_id_hdr.clone(),
-                                                entry_digest_hdr,
-                                            );
-                                            cx.notify();
+                                        cx.listener(|this, _, window, cx| {
+                                            this.step_range_commit(1, window, cx)
                                         }),
                                     ),
                                 )
@@ -1883,7 +2464,7 @@ impl WorkspaceView {
 
         div()
             .w_full()
-            .h(px(34.0))
+            .h(px(32.0))
             .px(px(12.0))
             .bg(t.elevated_bg)
             .border_b_1()
@@ -1891,13 +2472,13 @@ impl WorkspaceView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
-            .child(div().text_xs().text_color(t.text_muted).child("Find:"))
+            .gap(px(6.0))
+            .child(div().text_xs().text_color(t.text_muted).child("Find"))
             .child(
                 div()
                     .id("search-query-input")
                     .w(px(260.0))
-                    .h(px(24.0))
+                    .h(px(22.0))
                     .px(px(8.0))
                     .rounded(px(4.0))
                     .bg(t.panel_bg)
@@ -1920,13 +2501,13 @@ impl WorkspaceView {
                         }),
                     )
                     .child(if self.search_query.is_empty() {
-                        "Type to search diff...".to_string()
+                        "Type to search diff…".to_string()
                     } else {
                         self.search_query.clone()
                     }),
             )
             .child(
-                toolbar_button("btn-search-case", "Aa", self.search_case_sensitive, &t)
+                ghost_button("btn-search-case", "Aa", self.search_case_sensitive, &t)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
@@ -1936,23 +2517,21 @@ impl WorkspaceView {
                     ),
             )
             .child(
-                toolbar_button("btn-search-prev", "‹", false, &t).on_mouse_down(
+                compact_nav_arrow("btn-search-prev", "‹", true, &t).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.step_search(false, cx)),
                 ),
             )
             .child(
-                toolbar_button("btn-search-next", "›", false, &t).on_mouse_down(
+                compact_nav_arrow("btn-search-next", "›", true, &t).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| this.step_search(true, cx)),
                 ),
             )
             .child(div().text_xs().text_color(t.text_muted).child(match_info))
+            .child(div().flex_1())
             .child(
-                div().flex_1(),
-            )
-            .child(
-                toolbar_button("btn-search-close", "×", false, &t).on_mouse_down(
+                compact_nav_arrow("btn-search-close", "×", true, &t).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
                         this.search_open = false;
@@ -2069,15 +2648,16 @@ impl WorkspaceView {
                         )),
                 )
                 .child(
-                    toolbar_button("btn-force-large", "Load Diff Anyway", true, &t).on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.diff_options.force_large = true;
-                            if let Some(entry) = this.selected_entry().cloned() {
-                                this.load_file_diff(entry, false, cx);
-                            }
-                        }),
-                    ),
+                    primary_review_button("btn-force-large", "Load Diff Anyway", true, &t)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.diff_options.force_large = true;
+                                if let Some(entry) = this.selected_entry().cloned() {
+                                    this.load_file_diff(entry, false, cx);
+                                }
+                            }),
+                        ),
                 )
                 .into_any_element(),
             FileDiffBody::Error(err) => div()
@@ -2094,32 +2674,177 @@ impl WorkspaceView {
                 let display_count = af.fold.display_len();
                 let overview_bands = td.overview_bands.clone();
                 let total_aligned = td.rows.len();
+                let max_line_chars = af.max_line_chars;
+                let show_hscroll = max_line_chars > 64 || self.horizontal_offset_chars > 0;
 
                 div()
                     .flex_1()
                     .w_full()
                     .flex()
-                    .flex_row()
+                    .flex_col()
                     .overflow_hidden()
                     .child(
-                        div().flex_1().h_full().overflow_hidden().child(
-                            uniform_list(
-                                "side-by-side-diff",
-                                display_count,
-                                cx.processor(|this, range: Range<usize>, _window, cx| {
-                                    range
-                                        .filter_map(|ix| this.render_display_row(DisplayRowIndex(ix), cx))
-                                        .collect()
-                                }),
+                        div()
+                            .flex_1()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .overflow_hidden()
+                            .on_scroll(cx.listener(|this, event, _, cx| {
+                                this.handle_diff_scroll_wheel(event, cx)
+                            }))
+                            .child(
+                                div().flex_1().h_full().overflow_hidden().child(
+                                    uniform_list(
+                                        "side-by-side-diff",
+                                        display_count,
+                                        cx.processor(|this, range: Range<usize>, _window, cx| {
+                                            range
+                                                .filter_map(|ix| {
+                                                    this.render_display_row(
+                                                        DisplayRowIndex(ix),
+                                                        cx,
+                                                    )
+                                                })
+                                                .collect()
+                                        }),
+                                    )
+                                    .size_full()
+                                    .track_scroll(&self.diff_scroll),
+                                ),
                             )
-                            .size_full()
-                            .track_scroll(&self.diff_scroll),
-                        ),
+                            .child(self.render_overview_bar(overview_bands, total_aligned, cx)),
                     )
-                    .child(self.render_overview_bar(overview_bands, total_aligned, cx))
+                    .when(show_hscroll, |el| {
+                        el.child(self.render_horizontal_scrollbar(max_line_chars, cx))
+                    })
                     .into_any_element()
             }
         }
+    }
+
+    /// Subtle synced horizontal scrollbar strip along the bottom of the diff pane (`Shift+wheel`
+    /// or trackpad horizontal scroll or click-to-pan).
+    fn render_horizontal_scrollbar(
+        &self,
+        max_line_chars: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let offset = self.horizontal_offset_chars;
+        let max_offset = max_line_chars.saturating_sub(24).max(1);
+        let ratio = (offset as f32 / max_offset as f32).clamp(0.0, 1.0);
+        let visible_fraction = (64.0 / (max_line_chars.max(64) as f32)).clamp(0.12, 0.85);
+        let thumb_color = t.border_strong;
+        let track_color = t.sidebar_bg;
+
+        div()
+            .w_full()
+            .h(px(16.0))
+            .px(px(8.0))
+            .bg(t.toolbar_bg)
+            .border_t_1()
+            .border_color(t.border)
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .id("hscroll-left")
+                    .text_xs()
+                    .text_color(if offset > 0 { t.text_muted } else { t.text_dim })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.pan_horizontal(-12, cx)),
+                    )
+                    .child("‹"),
+            )
+            .child(
+                div()
+                    .id("hscroll-track")
+                    .flex_1()
+                    .h(px(8.0))
+                    .rounded(px(4.0))
+                    .bg(track_color)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            // Map click x relative to viewport width minus sidebar (~290px).
+                            let vp_w = f32::from(window.viewport_size().width);
+                            let track_x0 = if this
+                                .target
+                                .as_ref()
+                                .is_some_and(|tgt| tgt.is_single_file())
+                            {
+                                24.0
+                            } else {
+                                314.0
+                            };
+                            let track_w = (vp_w - track_x0 - 80.0).max(100.0);
+                            let rel =
+                                ((f32::from(event.position.x) - track_x0) / track_w).clamp(0.0, 1.0);
+                            this.horizontal_offset_chars = (rel * max_offset as f32).round() as usize;
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        canvas(
+                            |_bounds, _window, _cx| (),
+                            move |bounds: Bounds<Pixels>, _, window, _cx| {
+                                let w = f32::from(bounds.size.width);
+                                let thumb_w = (w * visible_fraction).max(28.0).min(w);
+                                let travel = (w - thumb_w).max(0.0);
+                                let x0 = f32::from(bounds.origin.x) + ratio * travel;
+                                let quad = Bounds::new(
+                                    point(px(x0), bounds.origin.y),
+                                    size(px(thumb_w), bounds.size.height),
+                                );
+                                window.paint_quad(fill(quad, thumb_color));
+                            },
+                        )
+                        .size_full(),
+                    ),
+            )
+            .child(
+                div()
+                    .id("hscroll-right")
+                    .text_xs()
+                    .text_color(if offset < max_offset {
+                        t.text_muted
+                    } else {
+                        t.text_dim
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.pan_horizontal(12, cx)),
+                    )
+                    .child("›"),
+            )
+            .child(
+                div()
+                    .id("hscroll-col")
+                    .w(px(58.0))
+                    .text_right()
+                    .text_xs()
+                    .text_color(t.text_dim)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.horizontal_offset_chars = 0;
+                            cx.notify();
+                        }),
+                    )
+                    .child(if offset > 0 {
+                        format!("Col {}", offset + 1)
+                    } else {
+                        "Shift+Scroll".to_string()
+                    }),
+            )
     }
 
     fn render_display_row(
@@ -2135,6 +2860,7 @@ impl WorkspaceView {
         let row = af.fold.display_to_row(display_idx)?;
 
         match row {
+            // Whisper-quiet fold separator without heavy boxed buttons inside the code area
             DisplayRow::FoldBanner {
                 segment_idx,
                 hidden_lines,
@@ -2146,18 +2872,19 @@ impl WorkspaceView {
                     .h(px(DIFF_ROW_HEIGHT))
                     .overflow_hidden()
                     .px(px(12.0))
-                    .bg(t.toolbar_bg)
-                    .border_b_1()
-                    .border_color(t.border)
+                    .bg(t.sidebar_bg)
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .gap(px(8.0))
+                    .gap(px(10.0))
                     .text_xs()
-                    .text_color(t.text_muted)
+                    .text_color(t.text_dim)
+                    .child(div().flex_1().h(px(1.0)).bg(t.border))
+                    .child(format!("{hidden_lines} unchanged lines"))
+                    .child("·")
                     .child(
-                        fold_action_button(
+                        fold_link(
                             SharedString::from(format!("fold-up-{segment_idx}")),
                             "↑ +20",
                             &t,
@@ -2173,9 +2900,9 @@ impl WorkspaceView {
                         ),
                     )
                     .child(
-                        fold_action_button(
+                        fold_link(
                             SharedString::from(format!("fold-all-{segment_idx}")),
-                            &format!("Expand all ({hidden_lines} unchanged lines)"),
+                            "Expand all",
                             &t,
                         )
                         .on_mouse_down(
@@ -2189,7 +2916,7 @@ impl WorkspaceView {
                         ),
                     )
                     .child(
-                        fold_action_button(
+                        fold_link(
                             SharedString::from(format!("fold-dn-{segment_idx}")),
                             "↓ +20",
                             &t,
@@ -2204,6 +2931,7 @@ impl WorkspaceView {
                             }),
                         ),
                     )
+                    .child(div().flex_1().h(px(1.0)).bg(t.border))
                     .into_any_element(),
             ),
             DisplayRow::Aligned(aligned_idx) => {
@@ -2294,8 +3022,9 @@ impl WorkspaceView {
                     }
                     let viewport_h = f32::from(window.viewport_size().height).max(1.0);
                     let ratio = (f32::from(event.position.y) / viewport_h).clamp(0.0, 1.0);
-                    let target_row =
-                        AlignedRowIndex(((ratio * total_aligned as f32) as usize).min(total_aligned - 1));
+                    let target_row = AlignedRowIndex(
+                        ((ratio * total_aligned as f32) as usize).min(total_aligned - 1),
+                    );
                     if let Some(af) = this.active_file.as_mut()
                         && let Some(disp) = af.fold.aligned_to_display(target_row)
                     {
@@ -2380,7 +3109,7 @@ impl WorkspaceView {
                                     .child("Switch Comparison Target"),
                             )
                             .child(
-                                toolbar_button("picker-close", "Esc", false, &t).on_mouse_down(
+                                ghost_button("picker-close", "Esc", false, &t).on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
                                         this.picker_open = false;
@@ -2390,7 +3119,6 @@ impl WorkspaceView {
                                 ),
                             ),
                     )
-                    // Git pending quick buttons + rev/range input
                     .when(has_repo, |el| {
                         el.child(
                             div()
@@ -2410,7 +3138,7 @@ impl WorkspaceView {
                                         .flex_row()
                                         .gap(px(6.0))
                                         .child(
-                                            toolbar_button("pick-all", "All Pending", false, &t)
+                                            segment_pill("pick-all", "All Pending", false, &t)
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, window, cx| {
@@ -2423,7 +3151,7 @@ impl WorkspaceView {
                                                 ),
                                         )
                                         .child(
-                                            toolbar_button("pick-unstaged", "Unstaged", false, &t)
+                                            segment_pill("pick-unstaged", "Unstaged", false, &t)
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, window, cx| {
@@ -2436,7 +3164,7 @@ impl WorkspaceView {
                                                 ),
                                         )
                                         .child(
-                                            toolbar_button("pick-staged", "Staged", false, &t)
+                                            segment_pill("pick-staged", "Staged", false, &t)
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, window, cx| {
@@ -2471,7 +3199,7 @@ impl WorkspaceView {
                                             picker_input_box(
                                                 "picker-git-input",
                                                 &self.picker_git_spec,
-                                                "Enter commit hash or A..B / A...B range...",
+                                                "Enter commit hash or A..B / A...B range…",
                                                 self.active_input == ActiveInput::PickerGitSpec,
                                                 &t,
                                             )
@@ -2484,7 +3212,7 @@ impl WorkspaceView {
                                             ),
                                         )
                                         .child(
-                                            toolbar_button("picker-git-go", "Open", true, &t)
+                                            primary_review_button("picker-git-go", "Open", true, &t)
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, window, cx| {
@@ -2495,23 +3223,20 @@ impl WorkspaceView {
                                 ),
                         )
                     })
-                    // Recent commits list (click to inspect commit; Shift-click to form contiguous range!)
                     .when(!self.picker_recent_commits.is_empty(), |el| {
                         let anchor_msg = match &self.picker_range_anchor {
-                            Some(a) => format!("Range start: {a} — click another commit to diff range"),
-                            None => "Recent commits (click to view; Shift-click two commits for a range)".to_string(),
+                            Some(a) => {
+                                format!("Range start: {a} — click another commit to diff range")
+                            }
+                            None => "Recent commits (click to view; Shift-click two commits for a range)"
+                                .to_string(),
                         };
                         el.child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(t.text_dim)
-                                        .child(anchor_msg),
-                                )
+                                .child(div().text_xs().text_color(t.text_dim).child(anchor_msg))
                                 .child(
                                     div()
                                         .max_h(px(210.0))
@@ -2523,8 +3248,11 @@ impl WorkspaceView {
                                         .flex()
                                         .flex_col()
                                         .children(
-                                            self.picker_recent_commits.iter().take(8).enumerate().map(
-                                                |(ix, commit)| {
+                                            self.picker_recent_commits
+                                                .iter()
+                                                .take(8)
+                                                .enumerate()
+                                                .map(|(ix, commit)| {
                                                     let cid = commit.id.clone();
                                                     let short = commit.short_id.clone();
                                                     let subj = commit.subject.clone();
@@ -2546,6 +3274,7 @@ impl WorkspaceView {
                                                         } else {
                                                             t.panel_bg
                                                         })
+                                                        .cursor_pointer()
                                                         .hover(move |s| s.bg(t.hover_bg))
                                                         .on_mouse_down(
                                                             MouseButton::Left,
@@ -2599,6 +3328,7 @@ impl WorkspaceView {
                                                         .child(
                                                             div()
                                                                 .flex_1()
+                                                                .min_w_0()
                                                                 .overflow_hidden()
                                                                 .whitespace_nowrap()
                                                                 .text_xs()
@@ -2607,17 +3337,16 @@ impl WorkspaceView {
                                                         )
                                                         .child(
                                                             div()
+                                                                .flex_shrink_0()
                                                                 .text_xs()
                                                                 .text_color(t.text_dim)
                                                                 .child(commit.author.clone()),
                                                         )
-                                                },
-                                            ),
+                                                }),
                                         ),
                                 ),
                         )
                     })
-                    // Arbitrary 2-way file or directory paths
                     .child(
                         div()
                             .flex()
@@ -2634,7 +3363,7 @@ impl WorkspaceView {
                                 picker_input_box(
                                     "picker-left-input",
                                     &self.picker_left_path,
-                                    "Left file or directory path...",
+                                    "Left file or directory path…",
                                     self.active_input == ActiveInput::PickerLeftPath,
                                     &t,
                                 )
@@ -2655,7 +3384,7 @@ impl WorkspaceView {
                                         picker_input_box(
                                             "picker-right-input",
                                             &self.picker_right_path,
-                                            "Right file or directory path...",
+                                            "Right file or directory path…",
                                             self.active_input == ActiveInput::PickerRightPath,
                                             &t,
                                         )
@@ -2668,7 +3397,7 @@ impl WorkspaceView {
                                         ),
                                     )
                                     .child(
-                                        toolbar_button("picker-paths-go", "Compare", true, &t)
+                                        primary_review_button("picker-paths-go", "Compare", true, &t)
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, window, cx| {
@@ -2685,17 +3414,16 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let window_title = self
+        let show_sidebar = !self
             .target
             .as_ref()
-            .map(|tgt| tgt.short_title())
-            .unwrap_or_else(|| "Local Code Review".to_string());
-        let show_sidebar = !self.target.as_ref().is_some_and(|tgt| tgt.is_single_file());
+            .is_some_and(|tgt| tgt.is_single_file());
 
         let inner = div()
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(t.window_bg)
@@ -2707,16 +3435,17 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &LastHunk, _, cx| this.jump_hunk_edge(false, cx)))
             .on_action(cx.listener(|this, _: &NextFile, _, cx| this.step_file(1, cx)))
             .on_action(cx.listener(|this, _: &PrevFile, _, cx| this.step_file(-1, cx)))
-            .on_action(
-                cx.listener(|this, _: &NextCommit, window, cx| this.step_range_commit(1, window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &PrevCommit, window, cx| this.step_range_commit(-1, window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &NextCommit, window, cx| {
+                this.step_range_commit(1, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PrevCommit, window, cx| {
+                this.step_range_commit(-1, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ToggleReviewed, _, cx| {
                 this.toggle_active_file_reviewed(cx)
             }))
             .on_action(cx.listener(|this, _: &OpenSearch, _, cx| {
+                this.view_menu_open = false;
                 this.search_open = true;
                 this.active_input = ActiveInput::SearchQuery;
                 cx.notify();
@@ -2727,6 +3456,7 @@ impl Render for WorkspaceView {
                 this.open_target_picker(cx)
             }))
             .on_action(cx.listener(|this, _: &FocusFileFilter, _, cx| {
+                this.view_menu_open = false;
                 this.active_input = ActiveInput::FileFilter;
                 cx.notify();
             }))
@@ -2735,7 +3465,9 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &CycleWhitespace, _, cx| this.cycle_whitespace(cx)))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| this.toggle_theme(cx)))
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
-                if this.picker_open {
+                if this.view_menu_open {
+                    this.view_menu_open = false;
+                } else if this.picker_open {
                     this.picker_open = false;
                 } else if this.search_open {
                     this.search_open = false;
@@ -2746,13 +3478,8 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|_, _: &QuitApp, window, _| {
                 window.remove_window();
             }))
-            // Wayland/CSD title bar + min/max/close buttons when server-side decorations are unavailable.
-            .when_some(
-                render_client_titlebar_if_needed(&window_title, &t, window),
-                |el, bar| el.child(bar),
-            )
-            .child(self.render_toolbar(cx))
-            .when_some(self.render_commit_header(cx), |el, hdr| el.child(hdr))
+            // Single unified header bar (integrates Wayland CSD drag + min/max/close)
+            .child(self.render_unified_header(window, cx))
             .when_some(self.error_banner.as_ref(), |el, err| {
                 el.child(
                     div()
@@ -2782,7 +3509,6 @@ impl Render for WorkspaceView {
                 )
             })
             .child(
-                // Main split body
                 div()
                     .flex_1()
                     .w_full()
@@ -2792,6 +3518,9 @@ impl Render for WorkspaceView {
                     .when(show_sidebar, |el| el.child(self.render_sidebar(cx)))
                     .child(self.render_diff_pane(cx)),
             )
+            .when(self.view_menu_open, |el| {
+                el.child(self.render_view_menu_popover(cx))
+            })
             .when(self.picker_open, |el| {
                 el.child(self.render_target_picker_modal(cx))
             });
@@ -2819,10 +3548,7 @@ fn render_side_cell(
     };
 
     let (line_no_text, content_elem) = match side_line {
-        None => (
-            String::new(),
-            div().flex_1().into_any_element(),
-        ),
+        None => (String::new(), div().flex_1().into_any_element()),
         Some(line) => {
             let line_idx = line.number.to_zero_based();
             let syntax_spans = match side {
@@ -2841,14 +3567,14 @@ fn render_side_cell(
             };
             let search_spans = af.search.spans_for(aligned_row, side);
 
-            // Apply horizontal scroll offset safely on char boundaries.
             let slice_start = char_offset_to_byte(&line.text, horiz_offset);
             let display_str = &line.text[slice_start..];
 
             let styled = if display_str.is_empty() {
                 div().flex_1().into_any_element()
             } else {
-                let runs = merge_styled_runs(&line.text, syntax_spans, &line.intraline, &search_spans);
+                let runs =
+                    merge_styled_runs(&line.text, syntax_spans, &line.intraline, &search_spans);
                 let highlights: Vec<(Range<usize>, HighlightStyle)> = runs
                     .into_iter()
                     .filter_map(|run| {
@@ -2941,70 +3667,153 @@ fn char_offset_to_byte(s: &str, char_offset: usize) -> usize {
         .map_or(s.len(), |(idx, _)| idx)
 }
 
-fn fold_action_button(
+/// Low-chrome borderless header action button.
+fn ghost_button(
     id: impl Into<gpui::ElementId>,
     label: &str,
+    active: bool,
     t: &UiTheme,
 ) -> gpui::Stateful<gpui::Div> {
     let hover = t.hover_bg;
     div()
         .id(id)
-        .h(px(18.0))
-        .px(px(7.0))
-        .rounded(px(3.0))
-        .bg(t.panel_bg)
-        .border_1()
-        .border_color(t.border)
-        .flex()
-        .items_center()
+        .px(px(8.0))
+        .py(px(4.0))
+        .rounded(px(4.0))
+        .bg(if active { t.accent_bg } else { t.titlebar_bg })
         .text_xs()
-        .text_color(t.text_muted)
+        .text_color(if active { t.accent } else { t.text })
         .cursor_pointer()
-        .hover(move |s| s.bg(hover).text_color(t.text))
+        .hover(move |s| s.bg(hover))
         .child(label.to_string())
 }
 
-fn toolbar_button(
+/// Compact pill used inside segmented switches and the `View ▾` popover.
+fn segment_pill(
     id: impl Into<gpui::ElementId>,
     label: &str,
     active: bool,
     t: &UiTheme,
 ) -> gpui::Stateful<gpui::Div> {
-    toolbar_button_enabled(id, label, active, true, t)
+    let hover = t.hover_bg;
+    div()
+        .id(id)
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(4.0))
+        .bg(if active { t.accent_bg } else { t.panel_bg })
+        .border_1()
+        .border_color(if active { t.accent } else { t.border })
+        .text_xs()
+        .text_color(if active { t.accent } else { t.text_muted })
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover).text_color(t.text))
+        .child(label.to_string())
 }
 
-fn toolbar_button_enabled(
+/// Primary call-to-action button (used sparingly for the focal review action).
+fn primary_review_button(
     id: impl Into<gpui::ElementId>,
     label: &str,
-    active: bool,
+    emphasized: bool,
+    t: &UiTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let hover = t.hover_bg;
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(3.0))
+        .rounded(px(4.0))
+        .bg(if emphasized { t.accent_bg } else { t.panel_bg })
+        .border_1()
+        .border_color(if emphasized { t.accent } else { t.border })
+        .text_xs()
+        .font_weight(if emphasized {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if emphasized { t.accent } else { t.reviewed_fg })
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(label.to_string())
+}
+
+/// Compact borderless arrow control (disabled cleanly when `enabled == false`).
+fn compact_nav_arrow(
+    id: impl Into<gpui::ElementId>,
+    glyph: &str,
     enabled: bool,
     t: &UiTheme,
 ) -> gpui::Stateful<gpui::Div> {
     let hover = t.hover_bg;
     let base = div()
         .id(id)
-        .px(px(8.0))
-        .py(px(3.0))
+        .w(px(22.0))
+        .h(px(20.0))
         .rounded(px(4.0))
-        .border_1()
+        .flex()
+        .items_center()
+        .justify_center()
         .text_xs();
 
     if !enabled {
         return base
-            .bg(t.toolbar_bg)
-            .border_color(t.border)
             .text_color(t.text_dim)
-            .opacity(0.45)
+            .opacity(0.35)
             .cursor_default()
-            .child(label.to_string());
+            .child(glyph.to_string());
     }
 
-    base.bg(if active { t.accent_bg } else { t.panel_bg })
-        .border_color(if active { t.accent } else { t.border })
-        .text_color(if active { t.accent } else { t.text })
+    base.text_color(t.text_muted)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover).text_color(t.text))
+        .child(glyph.to_string())
+}
+
+/// Whisper-quiet clickable text action inside inline fold separators.
+fn fold_link(
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    t: &UiTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let hover = t.hover_bg;
+    let accent = t.accent;
+    div()
+        .id(id)
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(3.0))
+        .text_xs()
+        .text_color(t.text_muted)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover).text_color(accent))
+        .child(label.to_string())
+}
+
+fn menu_action_row(
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    shortcut: &str,
+    t: &UiTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let hover = t.hover_bg;
+    div()
+        .id(id)
+        .w_full()
+        .px(px(6.0))
+        .py(px(4.0))
+        .rounded(px(4.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .text_xs()
+        .text_color(t.text)
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
         .child(label.to_string())
+        .child(div().text_color(t.text_dim).child(shortcut.to_string()))
 }
 
 fn picker_input_box(
@@ -3075,7 +3884,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[gpui::test]
-    fn headless_gpui_search_expands_fold_and_review_toggle_works(cx: &mut gpui::TestAppContext) {
+    fn headless_gpui_search_expands_fold_and_review_auto_advances(cx: &mut gpui::TestAppContext) {
         let dir_a = tempdir().unwrap();
         let dir_b = tempdir().unwrap();
 
@@ -3092,8 +3901,10 @@ mod tests {
         left[40] = "secret_needle_inside_folded_region".to_string();
         right[40] = "secret_needle_inside_folded_region".to_string();
 
-        fs::write(dir_a.path().join("demo.rs"), left.join("\n")).unwrap();
-        fs::write(dir_b.path().join("demo.rs"), right.join("\n")).unwrap();
+        fs::write(dir_a.path().join("a_demo.rs"), left.join("\n")).unwrap();
+        fs::write(dir_b.path().join("a_demo.rs"), right.join("\n")).unwrap();
+        fs::write(dir_a.path().join("b_second.rs"), "fn old() {}\n").unwrap();
+        fs::write(dir_b.path().join("b_second.rs"), "fn new() {}\n").unwrap();
 
         let target = ComparisonTarget::DirPair {
             left: dir_a.path().to_path_buf(),
@@ -3117,6 +3928,9 @@ mod tests {
         let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(config, window, cx));
         view.update(cx, |view, cx| {
             view.load_target_blocking_for_test(target, cx);
+            let first_id = view.selected_file_id.clone().unwrap();
+            assert_eq!(first_id.path.as_str(), "a_demo.rs");
+
             // Initially folded: row 40 is hidden inside a collapsed segment.
             let af = view.active_file.as_ref().unwrap();
             assert!(af.fold.display_len() < 50);
@@ -3131,10 +3945,13 @@ mod tests {
                 Some(DisplayRow::Aligned(AlignedRowIndex(40)))
             );
 
-            // Toggle reviewed state (FR-17).
+            // Marking first file reviewed automatically advances to next unreviewed file (`b_second.rs`).
             view.toggle_active_file_reviewed(cx);
-            let entry_id = view.selected_file_id.clone().unwrap();
-            assert_eq!(view.review_state.status(&entry_id), FileReviewStatus::Reviewed);
+            assert_eq!(view.review_state.status(&first_id), FileReviewStatus::Reviewed);
+            assert_eq!(
+                view.selected_file_id.as_ref().unwrap().path.as_str(),
+                "b_second.rs"
+            );
         });
     }
 }

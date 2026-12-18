@@ -1,3 +1,4 @@
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Bounds, Decorations, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, ResizeEdge, Styled as _, TitlebarOptions, Window, WindowBounds,
@@ -26,153 +27,122 @@ pub fn main_window_options(title: &str, cx: &App) -> WindowOptions {
         is_minimizable: true,
         app_id: Some("diffed".to_string()),
         window_min_size: Some(size(px(720.0), px(480.0))),
-        // Explicitly request Server decorations; on Wayland compositors without
-        // xdg-decoration (e.g. GNOME), GPUI keeps `Decorations::Client` and our
-        // `render_client_titlebar` draws full title bar + min/max/close controls.
+        // Request Server decorations; on Wayland compositors without xdg-decoration
+        // (e.g. GNOME/Mutter), GPUI keeps `Decorations::Client` and our unified header
+        // integrates drag handling and minimize/maximize/close window controls.
         window_decorations: Some(WindowDecorations::Server),
         ..Default::default()
     }
 }
 
-/// Renders a full client-side title bar with draggable area and Minimize / Maximize / Close
-/// buttons whenever the platform uses [`Decorations::Client`] (such as Linux/Wayland under
-/// GNOME/Mutter). Returns `None` when the OS/compositor provides server-side decorations.
-pub fn render_client_titlebar_if_needed(
-    title: &str,
-    theme: &UiTheme,
-    window: &Window,
-) -> Option<impl IntoElement> {
+/// Flexible middle spacer inside the unified header bar.
+///
+/// Under [`Decorations::Client`] (e.g. Linux/Wayland GNOME), acts as the native window drag
+/// handle with double-click maximize and right-click window menu. Under [`Decorations::Server`],
+/// acts as a plain flexible spacer.
+pub fn render_header_drag_spacer(window: &Window) -> impl IntoElement {
+    let is_client = matches!(window.window_decorations(), Decorations::Client { .. });
+
+    div()
+        .id("header-drag-spacer")
+        .flex_1()
+        .min_w(px(24.0))
+        .h_full()
+        .when(is_client, |el| {
+            el.window_control_area(WindowControlArea::Drag)
+                .on_mouse_down(MouseButton::Left, |event, window, _cx| {
+                    if event.click_count >= 2 {
+                        window.zoom_window();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
+                .on_mouse_down(MouseButton::Right, |event, window, _cx| {
+                    window.show_window_menu(event.position);
+                })
+        })
+}
+
+/// Renders Minimize / Maximize / Close buttons inside the unified header bar whenever the
+/// platform uses [`Decorations::Client`] (such as Linux/Wayland under GNOME/Mutter).
+/// Returns `None` when the OS/compositor provides server-side decorations.
+pub fn render_csd_window_controls(theme: &UiTheme, window: &Window) -> Option<impl IntoElement> {
     let Decorations::Client { .. } = window.window_decorations() else {
         return None;
     };
 
     let controls = window.window_controls();
-    let is_maximized = window.is_maximized();
-    let max_glyph = if is_maximized { "❐" } else { "□" };
-
-    let bg = theme.titlebar_bg;
-    let border = theme.border;
+    let max_glyph = if window.is_maximized() { "❐" } else { "□" };
     let text = theme.text;
-    let text_muted = theme.text_muted;
+    let border = theme.border;
     let hover = theme.hover_bg;
     let close_hover = theme.close_hover_bg;
-    let accent = theme.accent;
 
     Some(
         div()
-            .id("csd-titlebar")
-            .w_full()
-            .h(px(34.0))
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
-            .bg(bg)
-            .border_b_1()
-            .border_color(border)
-            .child(
-                // Left/Center draggable title region
-                div()
-                    .id("csd-drag-area")
-                    .flex_1()
-                    .h_full()
-                    .px(px(12.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |event, window, _cx| {
-                        if event.click_count >= 2 {
+            .h_full()
+            .pl(px(4.0))
+            .child(div().w(px(1.0)).h(px(18.0)).bg(border).mr(px(2.0)))
+            .when(controls.minimize, |el| {
+                el.child(
+                    div()
+                        .id("csd-btn-min")
+                        .w(px(34.0))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(text)
+                        .hover(move |s| s.bg(hover))
+                        .window_control_area(WindowControlArea::Min)
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            cx.stop_propagation();
+                            window.minimize_window();
+                        })
+                        .child("—"),
+                )
+            })
+            .when(controls.maximize, |el| {
+                el.child(
+                    div()
+                        .id("csd-btn-max")
+                        .w(px(34.0))
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(text)
+                        .hover(move |s| s.bg(hover))
+                        .window_control_area(WindowControlArea::Max)
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            cx.stop_propagation();
                             window.zoom_window();
-                        } else {
-                            window.start_window_move();
-                        }
-                    })
-                    .on_mouse_down(MouseButton::Right, |event, window, _cx| {
-                        window.show_window_menu(event.position);
-                    })
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(accent)
-                            .child("diffed"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(text_muted)
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .child(title.to_string()),
-                    ),
-            )
+                        })
+                        .child(max_glyph),
+                )
+            })
             .child(
-                // Right window control buttons: Minimize, Maximize/Restore, Close
                 div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
+                    .id("csd-btn-close")
+                    .w(px(36.0))
                     .h_full()
-                    .when(controls.minimize, |el| {
-                        el.child(
-                            div()
-                                .id("csd-btn-min")
-                                .w(px(38.0))
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(text)
-                                .hover(move |s| s.bg(hover))
-                                .window_control_area(WindowControlArea::Min)
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    cx.stop_propagation();
-                                    window.minimize_window();
-                                })
-                                .child("—"),
-                        )
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(text)
+                    .hover(move |s| s.bg(close_hover).text_color(gpui::rgb(0xffffff)))
+                    .window_control_area(WindowControlArea::Close)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        cx.stop_propagation();
+                        window.remove_window();
                     })
-                    .when(controls.maximize, |el| {
-                        el.child(
-                            div()
-                                .id("csd-btn-max")
-                                .w(px(38.0))
-                                .h_full()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(text)
-                                .hover(move |s| s.bg(hover))
-                                .window_control_area(WindowControlArea::Max)
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    cx.stop_propagation();
-                                    window.zoom_window();
-                                })
-                                .child(max_glyph),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("csd-btn-close")
-                            .w(px(40.0))
-                            .h_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_sm()
-                            .text_color(text)
-                            .hover(move |s| s.bg(close_hover).text_color(gpui::rgb(0xffffff)))
-                            .window_control_area(WindowControlArea::Close)
-                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                cx.stop_propagation();
-                                window.remove_window();
-                            })
-                            .child("×"),
-                    ),
+                    .child("×"),
             ),
     )
 }
@@ -282,6 +252,3 @@ pub fn apply_csd_outer_frame<E: IntoElement>(
 
     root
 }
-
-// Re-export FluentBuilder locally so `.when(...)` works smoothly.
-use gpui::prelude::FluentBuilder as _;
