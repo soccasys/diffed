@@ -9,7 +9,9 @@ pub mod fold;
 pub mod highlight;
 pub mod review;
 pub mod search;
+pub mod source;
 pub mod types;
+pub mod watcher;
 
 pub use diff::{
     AlignedRow, AlignedRowKind, BinaryDiffSummary, DiffHunk, DiffWarnings, FileDiffBody,
@@ -23,8 +25,14 @@ pub use highlight::{
 };
 pub use review::{FileReviewStatus, ReviewProgress, ReviewState};
 pub use search::{DiffSearchState, SearchMatch, find_matches_in_line};
+pub use source::{
+    ChangedFileEntry, CommitContext, CommitInfo, ComparisonTarget, DiffSnapshot, DiffSource,
+    FileContentPair, PendingScope, RangeSemantics, RangeViewMode, SideRef, TargetError,
+    fs::FsDiffSource, git::GitDiffSource, open_source_for_target, parse_git_spec_target,
+};
 pub use types::{
     AlignedRowIndex, ByteSpan, ChangeStatus, ContentDigest, DiffOptions, DisplayRowIndex, EolKind,
     FileIdentity, GenerationId, LineNumber, LineStats, RelPath, Side, StableLineAnchor,
     WhitespaceMode,
 };
+pub use watcher::{DiffWatcher, WatchSignal, WatchStatus};
