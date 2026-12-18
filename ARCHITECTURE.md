@@ -1,6 +1,6 @@
 # Architecture (How)
 
-> **Status:** Target architecture (pre-implementation). This document defines logical crates, module boundaries, canonical data contracts, pipelines, and resilience mechanisms to guide implementation of [`SPECIFICATION.md`](SPECIFICATION.md). File paths and crate layouts below describe the planned design, not yet implemented code.
+This document describes the module boundaries, canonical data contracts, pipelines, window decoration handling, and resilience mechanisms implemented across the `diffed` Cargo workspace to satisfy [`SPECIFICATION.md`](SPECIFICATION.md).
 
 ## Document Overview
 
@@ -205,10 +205,19 @@ sequenceDiagram
   - Custom-painted **`OverviewBar`** adjacent to the vertical scrollbar (`FR-10`).
 - **`TargetPickerModal`:** Keyboard-navigable overlay to switch Git commits, contiguous commit ranges, pending scopes, or open new repositories/file/directory pairs without leaving the app (`FR-6`).
 
-### Bundled Monospace Font & Asset Loading
+### Window Decorations & Linux/Wayland CSD Chrome (`crates/diffed/src/window_chrome.rs`)
 
-- `diffed` embeds a dedicated open-licensed monospace font (plus minimal UI icons) directly inside the binary and registers them through a custom GPUI `AssetSource` at startup. This guarantees consistent monospace glyph metrics, alignment, and line-height behavior across Linux, macOS, and Windows.
-- Attribution and verbatim license texts for the bundled font and `syntect` syntax assets will be tracked in `THIRD_PARTY_LICENSES.md` + `LICENSES/` once crate scaffolding selects exact versions.
+- At window creation, `main_window_options` requests `WindowDecorations::Server` with `is_resizable: true`, `is_minimizable: true`, `is_movable: true`, `app_id: Some("diffed")`, and `TitlebarOptions { title, appears_transparent: false, .. }`.
+- When the OS or Wayland compositor grants server-side decorations (`Decorations::Server`, e.g., X11, KDE Plasma Wayland, Sway, macOS, Windows), native title bar controls are used and kept in sync via `window.set_window_title(...)`.
+- When running under a Wayland compositor without `xdg-decoration` support (such as GNOME/Mutter), GPUI reports `Decorations::Client { tiling }`. `window_chrome.rs` detects this dynamically per frame and renders:
+  - A full client-side title bar with draggable title region (`WindowControlArea::Drag`, left-click `start_window_move`, double-click `zoom_window`, right-click `show_window_menu`).
+  - Explicit **Minimize** (`window.minimize_window()`), **Maximize/Restore** (`window.zoom_window()`), and **Close** (`window.remove_window()`) buttons annotated with `WindowControlArea::Min` / `Max` / `Close`.
+  - Outer border framing and edge resize hit-zones (`window.start_window_resize(ResizeEdge)`) when floating/untiled.
+
+### Bundled Monospace Font & Asset Loading (`crates/diffed/src/assets.rs`)
+
+- `diffed` embeds `LiberationMono-Regular.ttf` and `LiberationMono-Bold.ttf` directly inside the binary and registers them through `DiffedAssets` (`gpui::AssetSource`) plus `cx.text_system().add_fonts(...)` at startup, ensuring consistent monospace glyph metrics across Linux, macOS, and Windows.
+- Attribution and verbatim SIL OFL 1.1 license notices are tracked in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) and [`LICENSES/`](LICENSES/).
 
 ### Runtime Options & Precedence (No Config Files in v1)
 
