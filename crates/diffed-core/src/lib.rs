@@ -3,3 +3,28 @@
 //! Strictly free of GUI or display-server dependencies so all diffing,
 //! alignment, highlighting, Git inspection, directory walking, and review-state
 //! logic runs deterministically in headless CI.
+
+pub mod diff;
+pub mod fold;
+pub mod highlight;
+pub mod review;
+pub mod search;
+pub mod types;
+
+pub use diff::{
+    AlignedRow, AlignedRowKind, BinaryDiffSummary, DiffHunk, DiffWarnings, FileDiffBody,
+    OverviewBand, SideLine, SourceLine, TextDiff, compute_file_diff, compute_intraline_spans,
+    is_likely_binary, split_lines,
+};
+pub use fold::{DisplayRow, FoldProjection, FoldSegment};
+pub use highlight::{
+    HighlightedDiff, RgbColor, SearchSpan, StyledRun, SyntaxSpan, ThemeKind, highlight_text_diff,
+    merge_styled_runs,
+};
+pub use review::{FileReviewStatus, ReviewProgress, ReviewState};
+pub use search::{DiffSearchState, SearchMatch, find_matches_in_line};
+pub use types::{
+    AlignedRowIndex, ByteSpan, ChangeStatus, ContentDigest, DiffOptions, DisplayRowIndex, EolKind,
+    FileIdentity, GenerationId, LineNumber, LineStats, RelPath, Side, StableLineAnchor,
+    WhitespaceMode,
+};
