@@ -86,7 +86,7 @@ All four v1 comparison modes (`FR-1`–`FR-5`) produce the same canonical `DiffS
 
 - `gix::Repository` is `!Sync`, so the coordinator holds a shared `gix::ThreadSafeRepository` and calls `.to_thread_local()` on background worker threads.
 - **Zero Mutation Enforcement:** `GitProvider` only invokes read-only object database, index-read, tree-diff, rev-parse, and status queries; it never writes lockfiles (`.git/index.lock`), refs, or objects.
-- **Range Commit Enumeration (`FR-3`):** When a `GitRange` opens, `GitProvider` resolves the boundary commits (computing the merge-base for `A...B` three-dot ranges) and collects the ordered commit sequence once. Toggling between `Combined` and `CommitStep(k)` switches the active tree-pair lookup without re-walking history.
+- **Range Commit Enumeration & Inclusive Picker Ranges (`FR-2`, `FR-3`):** When a `GitRange` opens, `GitProvider` resolves the boundary commits (computing the merge-base for `A...B` three-dot ranges) and collects the ordered commit sequence once. Interactive multi-commit selection in the target picker produces an **inclusive** range (`older^..newer`, order-independent); `resolve_optional_range_base` maps `<root>^` on a parentless root commit to `None` (empty tree) so inclusive ranges starting at the initial commit work seamlessly. Toggling between `Combined` and `CommitStep(k)` switches the active tree-pair lookup without re-walking history.
 
 ### 2-Way Directory Comparison (`FR-5`)
 
@@ -131,9 +131,10 @@ flowchart LR
 3. **Bounded Intraline Diff (`FR-8`):**
    - Computed only for paired modified rows inside hunks where $\max(n_L, n_R) \le M_{\max}$ (default $M_{\max} = 200$) and both line lengths $\le B_{\max}$ (default $B_{\max} = 4,096$ bytes).
    - Tokenize paired lines into words, identifiers, whitespace runs, and punctuation, then diff tokens with `imara-diff` to produce sorted, non-overlapping UTF-8 byte ranges (`Vec<Range<usize>>`) per side. Hunks exceeding bounds fall back cleanly to whole-line diff tinting.
-4. **Syntax Highlighting & Span Merging (`FR-9`):**
-   - `syntect` tokenizes left and right files independently on a background thread (skipping lines $> 4,096$ bytes), returning sorted UTF-8 byte ranges tagged with semantic style IDs.
-   - For any visible line, syntax spans, intraline spans, and active search-match spans are merged in a single linear sweep of complexity $O(S_{\text{syn}} + S_{\text{intra}} + S_{\text{search}})$ into disjoint `StyledRun` slices before shaping in GPUI.
+4. **Two-Phase Async Syntax Highlighting & Span Merging (`FR-9`):**
+   - File loading is split into two non-blocking phases: **Phase 1** loads bytes and computes the row-aligned diff + intraline spans (~1–5 ms) so the diff renders immediately; **Phase 2** runs `syntect` off the UI thread (`highlight_text_diff_cancellable`) with a per-line `AtomicBool` cancel flag and shares the identical leading unchanged prefix's `ParseState`/`HighlightState` across left and right sides.
+   - `syntect` syntax/theme definitions are pre-warmed off-thread at startup (`warm_syntax_assets`), and `Cargo.toml` compiles `syntect`, `fancy-regex`, `regex-automata`, `flate2`, `imara-diff`, and `blake3` at `opt-level = 3` in dev builds to keep highlighting responsive even during local development.
+   - Lines $> 4,096$ bytes and files $> 2\text{ MiB}$ skip `syntect` deterministically. For any visible line, syntax spans, intraline spans, and active search-match spans are merged in a single sweep into disjoint UTF-8-boundary-safe `StyledRun` slices before shaping in GPUI.
 5. **Context Folding Projection (`FR-11`):**
    - Built as a lightweight segment table (`Vec<FoldSegment>`) over the immutable `Vec<AlignedRow>`, recording visible ranges and collapsed unchanged ranges (with configurable surrounding context $C$, default $C = 3$ lines).
    - Expanding a gap (incrementally by $\pm 20$ lines or completely) updates only the segment table in $O(K)$ time (where $K$ is the segment count) without recomputing the diff or syntax highlights.
@@ -193,26 +194,27 @@ sequenceDiagram
 
 ## 6. GPUI Presentation & Rendering Architecture
 
-### Planned View Hierarchy (Raw GPUI)
+### Implemented View Hierarchy (Raw GPUI)
 
-- **`WorkspaceView` (Root Entity):** Owns active `ComparisonTarget`, `DiffSnapshot`, `ReviewState`, runtime preferences, and global keyboard action bindings.
-- **`TopBarView`:** Target switcher trigger, pending-scope / commit-range controls (including Combined vs. `Commit k of N` stepper), commit metadata summary (`FR-20`), noise filter toggles (`FR-16`), and review progress counter (`X / Y reviewed`).
-- **`FileListView`:** Resizable left sidebar with filter input (`FR-13`), hide-reviewed toggle, and virtualized list/tree of `ChangedFileEntry` rows showing status badges, diff stats, and reviewed/stale-review indicators.
-- **`DiffView`:** Main side-by-side canvas built on GPUI's virtualized `uniform_list` (fixed line height per row for $O(1)$ scroll math and $\ge 60\text{ fps}$ scrolling on 50,000+ rows per `NFR-3`), rendering:
-  - Synchronized left and right panes (line number gutter, `+`/`-`/`~` indicator, syntax + intraline styled text, or hatched virtual filler row).
-  - Inline collapsible gap rows (`Expand +20 up`, `Expand all`, `Expand +20 down`).
-  - Floating in-diff search bar (`Ctrl+F` / `Cmd+F`) when active.
-  - Custom-painted **`OverviewBar`** adjacent to the vertical scrollbar (`FR-10`).
-- **`TargetPickerModal`:** Keyboard-navigable overlay to switch Git commits, contiguous commit ranges, pending scopes, or open new repositories/file/directory pairs without leaving the app (`FR-6`).
+- **`WorkspaceView` (Root Entity):** Owns active `ComparisonTarget`, `DiffSnapshot`, `ReviewState`, runtime preferences, generation tokens, and global keyboard action bindings (`cmd-*` on macOS, `ctrl-*` on Linux/Windows).
+- **Unified Header Bar (`38 px`):** Merges brand wordmark, clickable target breadcrumb (`Ctrl/Cmd+P`), conditional `GitPending` scope switch (`All | Unstaged | Staged`), flexible drag area (active `WindowControlArea::Drag` under Wayland CSD), review progress summary, `Find`, `View ▾` settings popover (Whitespace, Folding, Identical files, Theme, Reload), and Wayland CSD min/max/close controls.
+- **Two-Section Left Sidebar (`290 px`):**
+  - **`COMMITS` section** (in `GitRange` / `GitCommit` modes): displays `All Changes (Combined)` plus every commit in the range with boundary-aware `‹`/`›` steppers and compact active-commit metadata (with expandable `Notes` body).
+  - **`FILES` section:** displays `FILES (N)`, `Hide reviewed` toggle, path filter input (`Ctrl/Cmd+L`), and virtualized `uniform_list` of `ChangedFileEntry` rows with reviewed/stale badges and `+N -M` stats.
+- **`DiffView`:** Main side-by-side canvas built on GPUI's virtualized `uniform_list` with a single uniform `DIFF_ROW_HEIGHT = 22.0 px` shared by both code rows and whisper-quiet inline fold separators (`↑ +20`, `Expand all`, `↓ +20`) so filler blocks and hunks render seamlessly with zero horizontal seams:
+  - Focused file header (`34 px`) with borderless hunk nav (`↑ Hunk k/N ↓`) and one primary **`Mark Reviewed →`** CTA (auto-advancing to the next unreviewed file, with a **`Next Commit →`** prompt once all files in a stepped commit are reviewed).
+  - Synchronized left and right panes with trackpad horizontal scroll, `Shift+wheel`, `Shift+Left/Right`, and a synced clickable horizontal scrollbar along the bottom.
+  - Floating in-diff search bar (`Ctrl/Cmd+F`) and custom-painted interactive **`OverviewBar`** along the right edge (`FR-10`).
+- **`TargetPickerModal` (`Ctrl/Cmd+P`):** Keyboard-navigable overlay to switch pending scopes, enter arbitrary rev/range specs or 2-way file/directory paths, or pick single commits / **inclusive** multi-commit ranges (`older^..newer`) from recent history (`FR-2`, `FR-6`).
 
 ### Window Decorations & Linux/Wayland CSD Chrome (`crates/diffed/src/window_chrome.rs`)
 
 - At window creation, `main_window_options` requests `WindowDecorations::Server` with `is_resizable: true`, `is_minimizable: true`, `is_movable: true`, `app_id: Some("diffed")`, and `TitlebarOptions { title, appears_transparent: false, .. }`.
 - When the OS or Wayland compositor grants server-side decorations (`Decorations::Server`, e.g., X11, KDE Plasma Wayland, Sway, macOS, Windows), native title bar controls are used and kept in sync via `window.set_window_title(...)`.
-- When running under a Wayland compositor without `xdg-decoration` support (such as GNOME/Mutter), GPUI reports `Decorations::Client { tiling }`. `window_chrome.rs` detects this dynamically per frame and renders:
-  - A full client-side title bar with draggable title region (`WindowControlArea::Drag`, left-click `start_window_move`, double-click `zoom_window`, right-click `show_window_menu`).
-  - Explicit **Minimize** (`window.minimize_window()`), **Maximize/Restore** (`window.zoom_window()`), and **Close** (`window.remove_window()`) buttons annotated with `WindowControlArea::Min` / `Max` / `Close`.
-  - Outer border framing and edge resize hit-zones (`window.start_window_resize(ResizeEdge)`) when floating/untiled.
+- When running under a Wayland compositor without `xdg-decoration` support (such as GNOME/Mutter), GPUI reports `Decorations::Client { tiling }`. `window_chrome.rs` integrates directly into the **Unified Header Bar**:
+  - `render_header_drag_spacer` turns the flexible header gap into `WindowControlArea::Drag` (left-click `start_window_move`, double-click `zoom_window`, right-click `show_window_menu`).
+  - `render_csd_window_controls` appends explicit **Minimize** (`window.minimize_window()`), **Maximize/Restore** (`window.zoom_window()`), and **Close** (`window.remove_window()`) buttons annotated with `WindowControlArea::Min` / `Max` / `Close`.
+  - `apply_csd_outer_frame` adds outer border framing and edge resize hit-zones (`window.start_window_resize(ResizeEdge)`) when floating/untiled.
 
 ### Bundled Monospace Font & Asset Loading (`crates/diffed/src/assets.rs`)
 

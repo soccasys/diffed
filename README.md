@@ -4,11 +4,11 @@
 
 ## Highlights
 
-- **Unified Local Diffing:** Inspect Git pending changes (`All`, `Unstaged`, `Staged`, plus untracked files), single commits, contiguous commit ranges (`A..B` / `A...B`), or any two arbitrary files or directories on disk (including drop-in `git difftool` usage).
-- **Combined & Commit-by-Commit Review:** Toggle smoothly between the cumulative diff of a commit range and stepping through each commit individually (`Commit k/N`).
-- **Row-Aligned Side-by-Side Diffs:** Synchronized virtualized side-by-side panes with `syntect` syntax highlighting, word/token intraline highlights, collapsible unchanged context (`↑ +20`, `Expand all`, `↓ +20`), an interactive overview change bar, and in-diff text search (`Ctrl+F` / `Cmd+F`).
-- **Live Local Review Ergonomics:** Debounced background reload when files or Git refs change on disk, plus session-scoped reviewed-file checkmarks that automatically invalidate if a file's diff changes underneath you.
-- **Strictly Read-Only & Cross-Platform:** Zero mutations to files or Git state, bundling `Liberation Mono` for consistent metrics across Linux (Wayland & X11 with automatic server/client-side window decorations), macOS, and Windows.
+- **Unified Local Diffing:** Inspect Git pending changes (`All`, `Unstaged`, `Staged`, plus untracked files), single commits, contiguous commit ranges (`A..B` / `A...B`, or inclusive multi-commit selection in the `Ctrl/Cmd+P` picker), or any two arbitrary files or directories on disk (including drop-in `git difftool` usage).
+- **Commits + Files Sidebar & Guided Review:** View `All Changes (Combined)` alongside every commit in the range directly in the sidebar, step with boundary-aware controls, and click **`Mark Reviewed →`** (`r`) to auto-advance smoothly through unreviewed files.
+- **Row-Aligned Side-by-Side Diffs:** Instant non-blocking diff rendering with asynchronous cancellable `syntect` syntax highlighting, word/token intraline highlights, whisper-quiet collapsible context separators (`↑ +20`, `Expand all`, `↓ +20`), an interactive overview change bar, synced horizontal scrolling (`Shift+Scroll` / trackpad / scrollbar), and in-diff text search (`Ctrl/Cmd+F`).
+- **Focused Chrome & Cross-Platform Windowing:** Single unified 38 px header bar integrating Wayland client-side drag and min/max/close controls (with native server-side decorations where supported), plus a clean `View ▾` settings popover and bundled `Liberation Mono` across Linux, macOS, and Windows.
+- **Strictly Read-Only & Live Reload:** Zero mutations to files or Git state, with debounced background reload and automatic stale-review invalidation if a reviewed file changes underneath you.
 
 ## Quick Start
 
@@ -80,15 +80,15 @@ git difftool --extcmd="diffed"
 | `]` / `Alt+Right` | Next changed file |
 | `[` / `Alt+Left` | Previous changed file |
 | `Ctrl/Cmd+Right` / `Ctrl/Cmd+Left` | Next / previous commit in range step-through mode |
-| `r` | Toggle reviewed status on the active file |
+| `r` | Mark active file reviewed & auto-advance to next unreviewed file (or unmark) |
 | `Ctrl/Cmd+F` | Open in-diff search (`Enter` / `F3` next, `Shift+Enter` / `Shift+F3` prev) |
-| `Ctrl/Cmd+P` | Open in-app target & commit picker |
+| `Ctrl/Cmd+P` | Open target & commit picker (Shift-click then click to pick an inclusive range) |
 | `Ctrl/Cmd+L` | Focus file path filter |
 | `F5` / `Ctrl/Cmd+R` | Reload active comparison target |
-| `z` | Toggle context folding |
-| `w` | Cycle whitespace mode (`Exact` → `Ignore EOL/WS` → `Ignore All WS`) |
-| `t` | Toggle Dark / Light theme |
-| `Shift+Left` / `Shift+Right` | Pan diff horizontally |
+| `z` | Toggle context folding (also in `View ▾`) |
+| `w` | Cycle whitespace mode (also in `View ▾`) |
+| `t` | Toggle Dark / Light theme (also in `View ▾`) |
+| `Shift+Scroll` / `Shift+Left` / `Shift+Right` | Pan both diff panes horizontally |
 | `Esc` | Close active overlay or exit text input |
 | `Ctrl/Cmd+Q` | Quit `diffed` |
 
