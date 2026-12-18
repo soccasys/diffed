@@ -198,7 +198,8 @@ pub struct WorkspaceView {
     picker_git_spec: String,
     picker_left_path: String,
     picker_right_path: String,
-    picker_range_anchor: Option<String>,
+    /// Index into `picker_recent_commits` marking the first endpoint of an inclusive multi-commit selection.
+    picker_range_anchor: Option<usize>,
 }
 
 impl Focusable for WorkspaceView {
@@ -3224,11 +3225,15 @@ impl WorkspaceView {
                         )
                     })
                     .when(!self.picker_recent_commits.is_empty(), |el| {
-                        let anchor_msg = match &self.picker_range_anchor {
-                            Some(a) => {
-                                format!("Range start: {a} — click another commit to diff range")
-                            }
-                            None => "Recent commits (click to view; Shift-click two commits for a range)"
+                        let anchor_ix = self.picker_range_anchor;
+                        let anchor_msg = match anchor_ix
+                            .and_then(|ix| self.picker_recent_commits.get(ix))
+                        {
+                            Some(c) => format!(
+                                "Inclusive range start: {} — click another commit to review all commits between them (inclusive)",
+                                c.short_id
+                            ),
+                            None => "Recent commits (click to view one; Shift-click to start an inclusive range)"
                                 .to_string(),
                         };
                         el.child(
@@ -3236,10 +3241,40 @@ impl WorkspaceView {
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.0))
-                                .child(div().text_xs().text_color(t.text_dim).child(anchor_msg))
                                 .child(
                                     div()
-                                        .max_h(px(210.0))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .text_xs()
+                                                .text_color(if anchor_ix.is_some() {
+                                                    t.accent
+                                                } else {
+                                                    t.text_dim
+                                                })
+                                                .child(anchor_msg),
+                                        )
+                                        .when(anchor_ix.is_some(), |inner| {
+                                            inner.child(
+                                                ghost_button("picker-cancel-range", "Cancel", false, &t)
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.picker_range_anchor = None;
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .max_h(px(260.0))
                                         .overflow_hidden()
                                         .rounded(px(4.0))
                                         .border_1()
@@ -3250,16 +3285,11 @@ impl WorkspaceView {
                                         .children(
                                             self.picker_recent_commits
                                                 .iter()
-                                                .take(8)
+                                                .take(10)
                                                 .enumerate()
                                                 .map(|(ix, commit)| {
-                                                    let cid = commit.id.clone();
-                                                    let short = commit.short_id.clone();
                                                     let subj = commit.subject.clone();
-                                                    let is_anchor = self
-                                                        .picker_range_anchor
-                                                        .as_deref()
-                                                        == Some(commit.short_id.as_str());
+                                                    let is_anchor = anchor_ix == Some(ix);
                                                     div()
                                                         .id(("pick-commit", ix))
                                                         .w_full()
@@ -3271,6 +3301,12 @@ impl WorkspaceView {
                                                         .gap(px(8.0))
                                                         .bg(if is_anchor {
                                                             t.accent_bg
+                                                        } else {
+                                                            t.panel_bg
+                                                        })
+                                                        .border_l_2()
+                                                        .border_color(if is_anchor {
+                                                            t.accent
                                                         } else {
                                                             t.panel_bg
                                                         })
@@ -3287,29 +3323,24 @@ impl WorkspaceView {
                                                                 else {
                                                                     return;
                                                                 };
-                                                                if ev.modifiers.shift {
-                                                                    if let Some(first) = this.picker_range_anchor.take() {
-                                                                        this.set_target(
-                                                                            ComparisonTarget::GitRange {
-                                                                                repo_root,
-                                                                                base_spec: cid.clone(),
-                                                                                tip_spec: first,
-                                                                                semantics: RangeSemantics::TwoDot,
-                                                                                view: RangeViewMode::Combined,
-                                                                            },
-                                                                            true,
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                    } else {
-                                                                        this.picker_range_anchor = Some(short.clone());
-                                                                        cx.notify();
+                                                                if let Some(start_ix) = this.picker_range_anchor.take() {
+                                                                    if let Some(target) = build_inclusive_picker_target(
+                                                                        repo_root,
+                                                                        &this.picker_recent_commits,
+                                                                        start_ix,
+                                                                        ix,
+                                                                    ) {
+                                                                        this.set_target(target, true, window, cx);
                                                                     }
-                                                                } else {
+                                                                } else if ev.modifiers.shift {
+                                                                    this.picker_range_anchor = Some(ix);
+                                                                    cx.notify();
+                                                                } else if let Some(c) = this.picker_recent_commits.get(ix) {
+                                                                    let rev_spec = c.id.clone();
                                                                     this.set_target(
                                                                         ComparisonTarget::GitCommit {
                                                                             repo_root,
-                                                                            rev_spec: cid.clone(),
+                                                                            rev_spec,
                                                                         },
                                                                         true,
                                                                         window,
@@ -3335,6 +3366,17 @@ impl WorkspaceView {
                                                                 .text_color(t.text)
                                                                 .child(subj),
                                                         )
+                                                        .when(is_anchor, |inner| {
+                                                            inner.child(
+                                                                div()
+                                                                    .px(px(5.0))
+                                                                    .rounded(px(3.0))
+                                                                    .bg(t.accent_bg)
+                                                                    .text_xs()
+                                                                    .text_color(t.accent)
+                                                                    .child("Start"),
+                                                            )
+                                                        })
                                                         .child(
                                                             div()
                                                                 .flex_shrink_0()
@@ -3844,6 +3886,35 @@ fn picker_input_box(
         })
 }
 
+/// Builds an inclusive comparison target from two indices in `recent_commits`
+/// (which are ordered newest-first). Clicking either order (`older` then `newer` or
+/// `newer` then `older`) selects `[older ..= newer]` inclusively via `older^..newer`.
+fn build_inclusive_picker_target(
+    repo_root: PathBuf,
+    recent_commits: &[CommitInfo],
+    first_ix: usize,
+    second_ix: usize,
+) -> Option<ComparisonTarget> {
+    if first_ix == second_ix {
+        let c = recent_commits.get(first_ix)?;
+        return Some(ComparisonTarget::GitCommit {
+            repo_root,
+            rev_spec: c.short_id.clone(),
+        });
+    }
+    let newer_ix = first_ix.min(second_ix);
+    let older_ix = first_ix.max(second_ix);
+    let newer = recent_commits.get(newer_ix)?;
+    let older = recent_commits.get(older_ix)?;
+    Some(ComparisonTarget::GitRange {
+        repo_root,
+        base_spec: format!("{}^", older.short_id),
+        tip_spec: newer.short_id.clone(),
+        semantics: RangeSemantics::TwoDot,
+        view: RangeViewMode::Combined,
+    })
+}
+
 fn build_file_diff_body(
     content: &diffed_core::FileContentPair,
     opts: &DiffOptions,
@@ -3953,5 +4024,61 @@ mod tests {
                 "b_second.rs"
             );
         });
+    }
+
+    #[test]
+    fn inclusive_picker_range_is_order_independent_and_inclusive() {
+        let commits = vec![
+            CommitInfo {
+                id: "aaaa11110000".into(),
+                short_id: "aaaa1111".into(),
+                subject: "newest".into(),
+                body: String::new(),
+                author: "A".into(),
+                formatted_time: String::new(),
+            },
+            CommitInfo {
+                id: "bbbb22220000".into(),
+                short_id: "bbbb2222".into(),
+                subject: "middle".into(),
+                body: String::new(),
+                author: "A".into(),
+                formatted_time: String::new(),
+            },
+            CommitInfo {
+                id: "cccc33330000".into(),
+                short_id: "cccc3333".into(),
+                subject: "oldest".into(),
+                body: String::new(),
+                author: "A".into(),
+                formatted_time: String::new(),
+            },
+        ];
+
+        // Selecting newest (0) then oldest (2) produces inclusive `cccc3333^..aaaa1111`.
+        let t1 = build_inclusive_picker_target(PathBuf::from("."), &commits, 0, 2).unwrap();
+        // Selecting oldest (2) then newest (0) produces the exact same inclusive range.
+        let t2 = build_inclusive_picker_target(PathBuf::from("."), &commits, 2, 0).unwrap();
+        assert_eq!(t1, t2);
+        assert_eq!(
+            t1,
+            ComparisonTarget::GitRange {
+                repo_root: PathBuf::from("."),
+                base_spec: "cccc3333^".into(),
+                tip_spec: "aaaa1111".into(),
+                semantics: RangeSemantics::TwoDot,
+                view: RangeViewMode::Combined,
+            }
+        );
+
+        // Selecting the same commit twice opens it as a single commit.
+        let single = build_inclusive_picker_target(PathBuf::from("."), &commits, 1, 1).unwrap();
+        assert_eq!(
+            single,
+            ComparisonTarget::GitCommit {
+                repo_root: PathBuf::from("."),
+                rev_spec: "bbbb2222".into(),
+            }
+        );
     }
 }

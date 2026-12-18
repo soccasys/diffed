@@ -231,16 +231,18 @@ fn build_range_snapshot(
     semantics: RangeSemantics,
     view: RangeViewMode,
 ) -> Result<DiffSnapshot, TargetError> {
-    let base_commit = resolve_commit(repo, base_spec)?;
     let tip_commit = resolve_commit(repo, tip_spec)?;
+    let base_commit_id = resolve_optional_range_base(repo, base_spec)?;
 
-    let effective_base_id = match semantics {
-        RangeSemantics::TwoDot => base_commit.id,
-        RangeSemantics::ThreeDot => repo
-            .merge_base(base_commit.id, tip_commit.id)
-            .map_err(|e| TargetError::Git(format!("merge-base failed: {e}")))?
-            .ok_or_else(|| TargetError::Git("no common merge-base found".to_string()))?
-            .detach(),
+    let effective_base_id = match (semantics, base_commit_id) {
+        (RangeSemantics::TwoDot, id) => id,
+        (RangeSemantics::ThreeDot, Some(base_id)) => Some(
+            repo.merge_base(base_id, tip_commit.id)
+                .map_err(|e| TargetError::Git(format!("merge-base failed: {e}")))?
+                .ok_or_else(|| TargetError::Git("no common merge-base found".to_string()))?
+                .detach(),
+        ),
+        (RangeSemantics::ThreeDot, None) => None,
     };
 
     // Enumerate commits in `effective_base_id..tip_commit.id` (oldest first for step-through).
@@ -248,15 +250,19 @@ fn build_range_snapshot(
 
     match view {
         RangeViewMode::Combined => {
-            let base_tree = repo
-                .find_commit(effective_base_id)
-                .map_err(|e| TargetError::Git(e.to_string()))?
-                .tree()
-                .map_err(|e| TargetError::Git(e.to_string()))?;
+            let base_tree = match effective_base_id {
+                Some(base_id) => Some(
+                    repo.find_commit(base_id)
+                        .map_err(|e| TargetError::Git(e.to_string()))?
+                        .tree()
+                        .map_err(|e| TargetError::Git(e.to_string()))?,
+                ),
+                None => None,
+            };
             let tip_tree = tip_commit
                 .tree()
                 .map_err(|e| TargetError::Git(e.to_string()))?;
-            let entries = diff_trees_to_entries(repo, Some(&base_tree), Some(&tip_tree))?;
+            let entries = diff_trees_to_entries(repo, base_tree.as_ref(), Some(&tip_tree))?;
             let count = range_commits.len();
             let headline = format!(
                 "{base_spec}{}{tip_spec} ({count} commit{})",
@@ -334,19 +340,45 @@ fn build_range_snapshot(
     }
 }
 
+/// Resolves the base revision of a commit range, returning `Ok(None)` (empty tree)
+/// when `base_spec` has the form `<root>^` and `<root>` is a root commit with no parent.
+fn resolve_optional_range_base(
+    repo: &gix::Repository,
+    base_spec: &str,
+) -> Result<Option<gix::ObjectId>, TargetError> {
+    match resolve_commit(repo, base_spec) {
+        Ok(commit) => Ok(Some(commit.id)),
+        Err(err) => {
+            if let Some(stem) = base_spec.strip_suffix('^')
+                && let Ok(commit) = resolve_commit(repo, stem)
+                && commit.parent_ids().next().is_none()
+            {
+                return Ok(None);
+            }
+            Err(err)
+        }
+    }
+}
+
 fn collect_range_commits(
     repo: &gix::Repository,
-    base_id: gix::ObjectId,
+    base_id: Option<gix::ObjectId>,
     tip_id: gix::ObjectId,
 ) -> Result<Vec<CommitInfo>, TargetError> {
-    if base_id == tip_id {
+    if base_id == Some(tip_id) {
         return Ok(Vec::new());
     }
-    let walk = repo
-        .rev_walk([tip_id])
-        .with_hidden([base_id])
-        .all()
-        .map_err(|e| TargetError::Git(e.to_string()))?;
+    let walk = match base_id {
+        Some(base) => repo
+            .rev_walk([tip_id])
+            .with_hidden([base])
+            .all()
+            .map_err(|e| TargetError::Git(e.to_string()))?,
+        None => repo
+            .rev_walk([tip_id])
+            .all()
+            .map_err(|e| TargetError::Git(e.to_string()))?,
+    };
 
     let mut commits = Vec::new();
     for item in walk.take(500) {
@@ -1268,5 +1300,21 @@ mod tests {
         let recent = source.list_recent_commits(10).unwrap();
         assert_eq!(recent.len(), 2);
         assert!(recent[0].subject.contains("main diverged"));
+
+        // Inclusive range starting at the root commit (`<root>^..HEAD`) includes both commits.
+        let root_short = &recent[1].short_id;
+        let tip_short = &recent[0].short_id;
+        let inclusive_from_root = source
+            .build_snapshot(&ComparisonTarget::GitRange {
+                repo_root: root.to_path_buf(),
+                base_spec: format!("{root_short}^"),
+                tip_spec: tip_short.clone(),
+                semantics: RangeSemantics::TwoDot,
+                view: RangeViewMode::Combined,
+            })
+            .unwrap();
+        let ctx = inclusive_from_root.commit_context.unwrap();
+        assert_eq!(ctx.range_commits.len(), 2);
+        assert_eq!(inclusive_from_root.entries.len(), 2);
     }
 }
