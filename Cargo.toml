@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/diffed-core",
+    "crates/diffed",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.95"
+
+[workspace.dependencies]
+blake3 = "1.8"
+clap = { version = "4.6", features = ["derive"] }
+gix = { version = "0.91", default-features = false, features = [
+    "max-performance",
+    "basic",
+    "status",
+    "dirwalk",
+    "excludes",
+    "attributes",
+    "revision",
+    "index",
+    "blob-diff",
+    "sha1",
+    "sha256",
+    "parallel",
+] }
+gpui = "0.3"
+ignore = "0.4"
+imara-diff = "0.2"
+notify = "9.0"
+proptest = "1.12"
+syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
+tempfile = "3.27"
+thiserror = "2.0"
+time = { version = "0.3", features = ["formatting", "local-offset"] }
