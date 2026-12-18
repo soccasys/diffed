@@ -51,9 +51,44 @@ actions!(
     ]
 );
 
-/// Registers cross-platform keyboard shortcuts (`secondary-*` maps to `Cmd` on macOS,
-/// `Ctrl` on Linux and Windows) per `FR-14` and UI/UX standards.
+/// Registers cross-platform keyboard shortcuts (`cmd-*` on macOS, `ctrl-*` on
+/// Linux and Windows) per `FR-14` and UI/UX standards.
 pub fn register_keybindings(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    const NEXT_COMMIT: &str = "cmd-right";
+    #[cfg(not(target_os = "macos"))]
+    const NEXT_COMMIT: &str = "ctrl-right";
+
+    #[cfg(target_os = "macos")]
+    const PREV_COMMIT: &str = "cmd-left";
+    #[cfg(not(target_os = "macos"))]
+    const PREV_COMMIT: &str = "ctrl-left";
+
+    #[cfg(target_os = "macos")]
+    const OPEN_SEARCH: &str = "cmd-f";
+    #[cfg(not(target_os = "macos"))]
+    const OPEN_SEARCH: &str = "ctrl-f";
+
+    #[cfg(target_os = "macos")]
+    const OPEN_PICKER: &str = "cmd-p";
+    #[cfg(not(target_os = "macos"))]
+    const OPEN_PICKER: &str = "ctrl-p";
+
+    #[cfg(target_os = "macos")]
+    const FOCUS_FILTER: &str = "cmd-l";
+    #[cfg(not(target_os = "macos"))]
+    const FOCUS_FILTER: &str = "ctrl-l";
+
+    #[cfg(target_os = "macos")]
+    const RELOAD_KEY: &str = "cmd-r";
+    #[cfg(not(target_os = "macos"))]
+    const RELOAD_KEY: &str = "ctrl-r";
+
+    #[cfg(target_os = "macos")]
+    const QUIT_KEY: &str = "cmd-q";
+    #[cfg(not(target_os = "macos"))]
+    const QUIT_KEY: &str = "ctrl-q";
+
     cx.bind_keys([
         KeyBinding::new("alt-down", NextHunk, Some("Workspace")),
         KeyBinding::new("alt-up", PrevHunk, Some("Workspace")),
@@ -65,21 +100,21 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("[", PrevFile, Some("Workspace")),
         KeyBinding::new("alt-right", NextFile, Some("Workspace")),
         KeyBinding::new("alt-left", PrevFile, Some("Workspace")),
-        KeyBinding::new("secondary-right", NextCommit, Some("Workspace")),
-        KeyBinding::new("secondary-left", PrevCommit, Some("Workspace")),
+        KeyBinding::new(NEXT_COMMIT, NextCommit, Some("Workspace")),
+        KeyBinding::new(PREV_COMMIT, PrevCommit, Some("Workspace")),
         KeyBinding::new("r", ToggleReviewed, Some("Workspace")),
-        KeyBinding::new("secondary-f", OpenSearch, Some("Workspace")),
+        KeyBinding::new(OPEN_SEARCH, OpenSearch, Some("Workspace")),
         KeyBinding::new("f3", NextSearchMatch, Some("Workspace")),
         KeyBinding::new("shift-f3", PrevSearchMatch, Some("Workspace")),
-        KeyBinding::new("secondary-p", OpenTargetPicker, Some("Workspace")),
-        KeyBinding::new("secondary-l", FocusFileFilter, Some("Workspace")),
+        KeyBinding::new(OPEN_PICKER, OpenTargetPicker, Some("Workspace")),
+        KeyBinding::new(FOCUS_FILTER, FocusFileFilter, Some("Workspace")),
         KeyBinding::new("f5", Reload, Some("Workspace")),
-        KeyBinding::new("secondary-r", Reload, Some("Workspace")),
+        KeyBinding::new(RELOAD_KEY, Reload, Some("Workspace")),
         KeyBinding::new("z", ToggleFold, Some("Workspace")),
         KeyBinding::new("w", CycleWhitespace, Some("Workspace")),
         KeyBinding::new("t", ToggleTheme, Some("Workspace")),
         KeyBinding::new("escape", CloseOverlay, Some("Workspace")),
-        KeyBinding::new("secondary-q", QuitApp, Some("Workspace")),
+        KeyBinding::new(QUIT_KEY, QuitApp, Some("Workspace")),
     ]);
 }
 
@@ -2952,6 +2987,11 @@ mod tests {
             fold_enabled: true,
             theme: ThemeKind::Dark,
         };
+
+        cx.update(|cx| {
+            crate::assets::register_bundled_fonts(cx);
+            register_keybindings(cx);
+        });
 
         let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(config, window, cx));
         view.update(cx, |view, cx| {
