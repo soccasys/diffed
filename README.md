@@ -5,7 +5,7 @@
 ## Highlights
 
 - **Unified Local Diffing:** Inspect Git pending changes (`All`, `Unstaged`, `Staged`, plus untracked files), single commits, contiguous commit ranges (`A..B` / `A...B`, or inclusive multi-commit selection in the `Ctrl/Cmd+P` picker), or any two arbitrary files or directories on disk (including drop-in `git difftool` usage).
-- **Commits + Files Sidebar & Guided Review:** View `All Changes (Combined)` alongside every commit in the range directly in the sidebar, step with boundary-aware controls, and click **`Mark Reviewed →`** (`r`) to auto-advance smoothly through unreviewed files.
+- **Commits + Directory Tree Sidebar & Guided Review:** View `All Changes (Combined)` alongside every commit in the range above a collapsible, compacted directory tree (with folder review rollups, deleted-subtree indicators, moved-directory & rename origin hints, and a `Tree`/`Flat` toggle), and click **`Mark Reviewed →`** (`r`) to auto-advance smoothly through unreviewed files.
 - **Row-Aligned Side-by-Side Diffs:** Instant non-blocking diff rendering with asynchronous cancellable `syntect` syntax highlighting, word/token intraline highlights, whisper-quiet collapsible context separators (`↑ +20`, `Expand all`, `↓ +20`), an interactive overview change bar, synced horizontal scrolling (`Shift+Scroll` / trackpad / scrollbar), and in-diff text search (`Ctrl/Cmd+F`).
 - **Focused Chrome & Cross-Platform Windowing:** Single unified 38 px header bar integrating Wayland client-side drag and min/max/close controls (with native server-side decorations where supported), plus a clean `View ▾` settings popover and bundled `Liberation Mono` across Linux, macOS, and Windows.
 - **Strictly Read-Only & Live Reload:** Zero mutations to files or Git state, with debounced background reload and automatic stale-review invalidation if a reviewed file changes underneath you.
@@ -113,6 +113,7 @@ diffed/
 │   │       ├── fold.rs            # O(log K) context folding projection
 │   │       ├── search.rs          # Unicode-safe in-diff search
 │   │       ├── review.rs          # Session review state & stale-digest invalidation
+│   │       ├── tree.rs            # Compacted directory tree, rename/delete hints & rollups
 │   │       ├── watcher.rs         # Debounced notify watcher (.gitignore-aware)
 │   │       └── source/            # Unified DiffSource (gix Git + 2-way FS)
 │   └── diffed/                    # Raw GPUI desktop application

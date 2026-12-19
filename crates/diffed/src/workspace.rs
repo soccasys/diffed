@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -5,13 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use diffed_core::{
-    AlignedRow, AlignedRowIndex, AlignedRowKind, ChangedFileEntry, CommitInfo, ComparisonTarget,
-    DiffOptions, DiffSearchState, DiffSnapshot, DiffSource, DiffWatcher, DisplayRow,
-    DisplayRowIndex, FileDiffBody, FileIdentity, FileReviewStatus, FoldProjection, GenerationId,
-    GitDiffSource, HighlightedDiff, PendingScope, RangeSemantics, RangeViewMode, ReviewState, Side,
-    SideLine, ThemeKind, WatchSignal, WatchStatus, WhitespaceMode, compute_file_diff,
+    AlignedRow, AlignedRowIndex, AlignedRowKind, ChangeStatus, ChangedFileEntry, CommitInfo,
+    ComparisonTarget, DiffOptions, DiffSearchState, DiffSnapshot, DiffSource, DiffWatcher,
+    DisplayRow, DisplayRowIndex, FileDiffBody, FileIdentity, FileReviewStatus, FileTreeRow,
+    FoldProjection, GenerationId, GitDiffSource, HighlightedDiff, PendingScope, RangeSemantics,
+    RangeViewMode, ReviewState, Side, SideLine, ThemeKind, WatchSignal, WatchStatus,
+    WhitespaceMode, ancestor_dir_prefixes, build_file_tree, compute_file_diff,
     highlight_text_diff_cancellable, merge_styled_runs, open_source_for_target,
-    parse_git_spec_target, warm_syntax_assets,
+    parse_git_spec_target, tree_file_order, warm_syntax_assets,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -171,10 +173,12 @@ pub struct WorkspaceView {
     _watcher: Option<DiffWatcher>,
     _watcher_task: Option<gpui::Task<()>>,
 
-    // File list & review state
+    // File list / directory tree & review state
     selected_file_id: Option<FileIdentity>,
     file_filter: String,
     hide_reviewed: bool,
+    file_tree_mode: bool,
+    collapsed_dirs: HashSet<String>,
     review_state: ReviewState,
     file_list_scroll: UniformListScrollHandle,
 
@@ -234,6 +238,8 @@ impl WorkspaceView {
             selected_file_id: None,
             file_filter: String::new(),
             hide_reviewed: false,
+            file_tree_mode: true,
+            collapsed_dirs: HashSet::new(),
             review_state: ReviewState::new(),
             file_list_scroll: UniformListScrollHandle::new(),
 
@@ -281,6 +287,7 @@ impl WorkspaceView {
     ) {
         if reset_review {
             self.review_state.clear();
+            self.collapsed_dirs.clear();
             self.selected_file_id = None;
             self.active_file = None;
             self.horizontal_offset_chars = 0;
@@ -631,6 +638,17 @@ impl WorkspaceView {
             .collect()
     }
 
+    /// Filtered entries ordered to match the active sidebar layout (directory-tree order in Tree
+    /// mode, flat lexicographic path order in Flat mode).
+    fn ordered_filtered_entries(&self) -> Vec<&ChangedFileEntry> {
+        let filtered = self.filtered_entries();
+        if !self.file_tree_mode {
+            return filtered;
+        }
+        let order = tree_file_order(&filtered, &self.review_state);
+        order.into_iter().map(|ix| filtered[ix]).collect()
+    }
+
     fn selected_entry(&self) -> Option<&ChangedFileEntry> {
         let id = self.selected_file_id.as_ref()?;
         self.snapshot
@@ -640,10 +658,20 @@ impl WorkspaceView {
             .find(|e| &e.id == id)
     }
 
+    /// Expands any collapsed ancestor directories containing `id` so the selected file is visible.
+    fn reveal_file_in_tree(&mut self, id: &FileIdentity) {
+        if self.collapsed_dirs.is_empty() {
+            return;
+        }
+        for prefix in ancestor_dir_prefixes(id.path.as_str()) {
+            self.collapsed_dirs.remove(&prefix);
+        }
+    }
+
     /// Finds the next unreviewed (or changed-since-reviewed) file after `after_id` in the
-    /// current filtered list, wrapping around to the top if needed.
+    /// active sidebar display order, wrapping around to the top if needed.
     fn next_unreviewed_file_after(&self, after_id: &FileIdentity) -> Option<(usize, FileIdentity)> {
-        let entries = self.filtered_entries();
+        let entries = self.ordered_filtered_entries();
         if entries.is_empty() {
             return None;
         }
@@ -668,6 +696,7 @@ impl WorkspaceView {
         if self.selected_file_id.as_ref() == Some(&id) {
             return;
         }
+        self.reveal_file_in_tree(&id);
         self.selected_file_id = Some(id);
         self.horizontal_offset_chars = 0;
         self.diff_options.force_large = false;
@@ -679,7 +708,7 @@ impl WorkspaceView {
 
     fn step_file(&mut self, delta: isize, cx: &mut Context<Self>) {
         let entries: Vec<FileIdentity> = self
-            .filtered_entries()
+            .ordered_filtered_entries()
             .into_iter()
             .map(|e| e.id.clone())
             .collect();
@@ -1949,9 +1978,37 @@ impl WorkspaceView {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let filtered: Vec<ChangedFileEntry> =
-            self.filtered_entries().into_iter().cloned().collect();
-        let count = filtered.len();
+        let filtered_refs = self.filtered_entries();
+        let count = filtered_refs.len();
+        let force_expand = !self.file_filter.is_empty();
+        let tree_rows: Vec<FileTreeRow> = if self.file_tree_mode {
+            build_file_tree(
+                &filtered_refs,
+                &self.review_state,
+                &self.collapsed_dirs,
+                force_expand,
+            )
+        } else {
+            filtered_refs
+                .iter()
+                .enumerate()
+                .map(|(entry_index, entry)| {
+                    let label = match &entry.old_path {
+                        Some(old) => format!("{} → {}", old.file_name(), entry.path),
+                        None => entry.path.as_str().to_string(),
+                    };
+                    FileTreeRow::File {
+                        entry_index,
+                        label,
+                        origin_hint: None,
+                        depth: 0,
+                    }
+                })
+                .collect()
+        };
+        let filtered: Vec<ChangedFileEntry> = filtered_refs.into_iter().cloned().collect();
+        let visible_row_count = tree_rows.len();
+
         let filter_active = self.active_input == ActiveInput::FileFilter;
         let filter_display = if self.file_filter.is_empty() {
             "Filter files…".to_string()
@@ -1960,7 +2017,7 @@ impl WorkspaceView {
         };
 
         div()
-            .w(px(290.0))
+            .w(px(300.0))
             .flex_shrink_0()
             .h_full()
             .bg(t.sidebar_bg)
@@ -1971,7 +2028,7 @@ impl WorkspaceView {
             .when_some(self.render_commits_sidebar_section(cx), |el, sec| {
                 el.child(sec)
             })
-            // FILES section header + filter
+            // FILES section header + Tree/Flat toggle + Hide reviewed + filter
             .child(
                 div()
                     .px(px(10.0))
@@ -1988,6 +2045,7 @@ impl WorkspaceView {
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap(px(4.0))
                             .child(
                                 div()
                                     .text_xs()
@@ -1997,35 +2055,65 @@ impl WorkspaceView {
                             )
                             .child(
                                 div()
-                                    .id("btn-hide-reviewed")
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(3.0))
-                                    .text_xs()
-                                    .text_color(if self.hide_reviewed {
-                                        t.accent
-                                    } else {
-                                        t.text_dim
-                                    })
-                                    .bg(if self.hide_reviewed {
-                                        t.accent_bg
-                                    } else {
-                                        t.sidebar_bg
-                                    })
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(t.hover_bg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.hide_reviewed = !this.hide_reviewed;
-                                            cx.notify();
-                                        }),
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id("btn-tree-flat")
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .text_xs()
+                                            .text_color(t.text_muted)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(t.hover_bg).text_color(t.text))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.file_tree_mode = !this.file_tree_mode;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if self.file_tree_mode {
+                                                "Tree"
+                                            } else {
+                                                "Flat"
+                                            }),
                                     )
-                                    .child(if self.hide_reviewed {
-                                        "Unreviewed only"
-                                    } else {
-                                        "Hide reviewed"
-                                    }),
+                                    .child(
+                                        div()
+                                            .id("btn-hide-reviewed")
+                                            .px(px(5.0))
+                                            .py(px(1.0))
+                                            .rounded(px(3.0))
+                                            .text_xs()
+                                            .text_color(if self.hide_reviewed {
+                                                t.accent
+                                            } else {
+                                                t.text_dim
+                                            })
+                                            .bg(if self.hide_reviewed {
+                                                t.accent_bg
+                                            } else {
+                                                t.sidebar_bg
+                                            })
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(t.hover_bg))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.hide_reviewed = !this.hide_reviewed;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if self.hide_reviewed {
+                                                "Unreviewed"
+                                            } else {
+                                                "Hide ✓"
+                                            }),
+                                    ),
                             ),
                     )
                     .child(
@@ -2056,138 +2144,282 @@ impl WorkspaceView {
                             .child(filter_display),
                     ),
             )
-            // Virtualized file list
+            // Virtualized directory tree / flat file list (uniform 26 px row height)
             .child(
                 div().flex_1().w_full().overflow_hidden().child(
                     uniform_list(
                         "changed-files-list",
-                        count,
+                        visible_row_count,
                         cx.processor(move |this, range: Range<usize>, _window, cx| {
                             let t = this.theme;
                             range
-                                .filter_map(|ix| filtered.get(ix).map(|e| (ix, e)))
-                                .map(|(ix, entry)| {
-                                    let is_selected =
-                                        this.selected_file_id.as_ref() == Some(&entry.id);
-                                    let rev_status = this.review_state.status(&entry.id);
-                                    let entry_id = entry.id.clone();
-                                    let entry_id_rev = entry.id.clone();
-                                    let digest = entry.digest;
-                                    let badge_color = t.status_color(entry.status);
-                                    let label = match &entry.old_path {
-                                        Some(old) => format!("{} → {}", old.file_name(), entry.path),
-                                        None => entry.path.as_str().to_string(),
-                                    };
-                                    let rev_glyph = match rev_status {
-                                        FileReviewStatus::Reviewed => "✓",
-                                        FileReviewStatus::ChangedSinceReviewed => "!",
-                                        FileReviewStatus::Unreviewed => "○",
-                                    };
-                                    let rev_color = match rev_status {
-                                        FileReviewStatus::Reviewed => t.reviewed_fg,
-                                        FileReviewStatus::ChangedSinceReviewed => t.stale_fg,
-                                        FileReviewStatus::Unreviewed => t.text_dim,
-                                    };
+                                .filter_map(|ix| tree_rows.get(ix).map(|row| (ix, row)))
+                                .filter_map(|(ix, row)| match row {
+                                    FileTreeRow::Dir {
+                                        path,
+                                        label,
+                                        renamed_hint,
+                                        depth,
+                                        collapsed,
+                                        all_deleted,
+                                        all_renamed,
+                                        review_status,
+                                        reviewed_count,
+                                        total_count,
+                                    } => {
+                                        let dir_path = path.clone();
+                                        let indent = 8.0 + (*depth as f32) * 14.0;
+                                        let chevron = if *collapsed { "▸" } else { "▾" };
+                                        let dir_color = if *all_deleted {
+                                            t.gutter_deleted
+                                        } else if *review_status == FileReviewStatus::Reviewed {
+                                            t.text_dim
+                                        } else {
+                                            t.text_muted
+                                        };
+                                        let rollup_text = match review_status {
+                                            FileReviewStatus::Reviewed => Some(("✓".to_string(), t.reviewed_fg)),
+                                            FileReviewStatus::ChangedSinceReviewed => {
+                                                Some(("!".to_string(), t.stale_fg))
+                                            }
+                                            FileReviewStatus::Unreviewed if *reviewed_count > 0 => {
+                                                Some((
+                                                    format!("{reviewed_count}/{total_count}"),
+                                                    t.text_dim,
+                                                ))
+                                            }
+                                            FileReviewStatus::Unreviewed => None,
+                                        };
 
-                                    div()
-                                        .id(("file-row", ix))
-                                        .w_full()
-                                        .h(px(28.0))
-                                        .px(px(8.0))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .bg(if is_selected {
-                                            t.active_bg
-                                        } else {
-                                            t.sidebar_bg
-                                        })
-                                        .border_l_2()
-                                        .border_color(if is_selected {
-                                            t.accent
-                                        } else {
-                                            t.sidebar_bg
-                                        })
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(t.hover_bg))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.select_file(entry_id.clone(), cx);
-                                            }),
-                                        )
-                                        .child(
+                                        Some(
                                             div()
-                                                .id(("rev-toggle", ix))
-                                                .w(px(16.0))
-                                                .h(px(16.0))
-                                                .flex_shrink_0()
+                                                .id(("dir-row", ix))
+                                                .w_full()
+                                                .h(px(26.0))
+                                                .pl(px(indent))
+                                                .pr(px(8.0))
                                                 .flex()
+                                                .flex_row()
                                                 .items_center()
-                                                .justify_center()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rev_color)
+                                                .gap(px(5.0))
+                                                .bg(t.sidebar_bg)
+                                                .border_l_2()
+                                                .border_color(t.sidebar_bg)
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(t.hover_bg))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.review_state.toggle_reviewed(
-                                                            entry_id_rev.clone(),
-                                                            digest,
-                                                        );
+                                                        if !this.collapsed_dirs.remove(&dir_path) {
+                                                            this.collapsed_dirs
+                                                                .insert(dir_path.clone());
+                                                        }
                                                         cx.notify();
                                                     }),
                                                 )
-                                                .child(rev_glyph),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(12.0))
-                                                .flex_shrink_0()
-                                                .text_xs()
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(badge_color)
-                                                .child(entry.status.badge()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .pr(px(4.0))
-                                                .overflow_hidden()
-                                                .whitespace_nowrap()
-                                                .text_xs()
-                                                .text_color(
-                                                    if rev_status == FileReviewStatus::Reviewed {
-                                                        t.text_dim
-                                                    } else {
-                                                        t.text
-                                                    },
+                                                .child(
+                                                    div()
+                                                        .w(px(12.0))
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .text_color(t.text_dim)
+                                                        .child(chevron),
                                                 )
-                                                .child(label),
-                                        )
-                                        .when_some(entry.stats, |el, st| {
-                                            el.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .gap(px(3.0))
-                                                    .text_xs()
-                                                    .child(
+                                                .when(*all_deleted, |el| {
+                                                    el.child(
                                                         div()
-                                                            .text_color(t.gutter_added)
-                                                            .child(format!("+{}", st.added)),
-                                                    )
-                                                    .child(
-                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
                                                             .text_color(t.gutter_deleted)
-                                                            .child(format!("-{}", st.deleted)),
-                                                    ),
-                                            )
-                                        })
+                                                            .child("D"),
+                                                    )
+                                                })
+                                                .when(!*all_deleted && *all_renamed && renamed_hint.is_some(), |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(t.badge_renamed)
+                                                            .child("R"),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(dir_color)
+                                                        .child(label.clone()),
+                                                )
+                                                .when_some(renamed_hint.as_ref(), |el, hint| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .text_color(t.badge_renamed)
+                                                            .child(hint.clone()),
+                                                    )
+                                                })
+                                                .when_some(rollup_text, |el, (txt, col)| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(col)
+                                                            .child(txt),
+                                                    )
+                                                })
+                                                .into_any_element(),
+                                        )
+                                    }
+                                    FileTreeRow::File {
+                                        entry_index,
+                                        label,
+                                        origin_hint,
+                                        depth,
+                                    } => {
+                                        let entry = filtered.get(*entry_index)?;
+                                        let is_selected =
+                                            this.selected_file_id.as_ref() == Some(&entry.id);
+                                        let rev_status = this.review_state.status(&entry.id);
+                                        let entry_id = entry.id.clone();
+                                        let entry_id_rev = entry.id.clone();
+                                        let digest = entry.digest;
+                                        let badge_color = t.status_color(entry.status);
+                                        let indent = 8.0 + (*depth as f32) * 14.0;
+                                        let is_deleted = entry.status == ChangeStatus::Deleted;
+
+                                        let rev_glyph = match rev_status {
+                                            FileReviewStatus::Reviewed => "✓",
+                                            FileReviewStatus::ChangedSinceReviewed => "!",
+                                            FileReviewStatus::Unreviewed => "○",
+                                        };
+                                        let rev_color = match rev_status {
+                                            FileReviewStatus::Reviewed => t.reviewed_fg,
+                                            FileReviewStatus::ChangedSinceReviewed => t.stale_fg,
+                                            FileReviewStatus::Unreviewed => t.text_dim,
+                                        };
+                                        let name_color = if rev_status == FileReviewStatus::Reviewed {
+                                            t.text_dim
+                                        } else if is_deleted {
+                                            t.gutter_deleted
+                                        } else {
+                                            t.text
+                                        };
+
+                                        Some(
+                                            div()
+                                                .id(("file-row", ix))
+                                                .w_full()
+                                                .h(px(26.0))
+                                                .pl(px(indent))
+                                                .pr(px(8.0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .bg(if is_selected {
+                                                    t.active_bg
+                                                } else {
+                                                    t.sidebar_bg
+                                                })
+                                                .border_l_2()
+                                                .border_color(if is_selected {
+                                                    t.accent
+                                                } else {
+                                                    t.sidebar_bg
+                                                })
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(t.hover_bg))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.select_file(entry_id.clone(), cx);
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(("rev-toggle", ix))
+                                                        .w(px(14.0))
+                                                        .h(px(16.0))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rev_color)
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.review_state.toggle_reviewed(
+                                                                    entry_id_rev.clone(),
+                                                                    digest,
+                                                                );
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(rev_glyph),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(12.0))
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(badge_color)
+                                                        .child(entry.status.badge()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .pr(px(4.0))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_xs()
+                                                        .text_color(name_color)
+                                                        .child(label.clone()),
+                                                )
+                                                .when_some(origin_hint.as_ref(), |el, hint| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .text_color(t.text_dim)
+                                                            .child(hint.clone()),
+                                                    )
+                                                })
+                                                .when_some(entry.stats, |el, st| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .gap(px(3.0))
+                                                            .text_xs()
+                                                            .child(
+                                                                div()
+                                                                    .text_color(t.gutter_added)
+                                                                    .child(format!("+{}", st.added)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_color(t.gutter_deleted)
+                                                                    .child(format!("-{}", st.deleted)),
+                                                            ),
+                                                    )
+                                                })
+                                                .into_any_element(),
+                                        )
+                                    }
                                 })
                                 .collect()
                         }),
@@ -2832,7 +3064,7 @@ impl WorkspaceView {
                             {
                                 24.0
                             } else {
-                                314.0
+                                324.0
                             };
                             let track_w = (vp_w - track_x0 - 80.0).max(100.0);
                             let rel =

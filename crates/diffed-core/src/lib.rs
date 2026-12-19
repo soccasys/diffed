@@ -10,6 +10,7 @@ pub mod highlight;
 pub mod review;
 pub mod search;
 pub mod source;
+pub mod tree;
 pub mod types;
 pub mod watcher;
 
@@ -30,6 +31,7 @@ pub use source::{
     FileContentPair, PendingScope, RangeSemantics, RangeViewMode, SideRef, TargetError,
     fs::FsDiffSource, git::GitDiffSource, open_source_for_target, parse_git_spec_target,
 };
+pub use tree::{FileTreeRow, ancestor_dir_prefixes, build_file_tree, tree_file_order};
 pub use types::{
     AlignedRowIndex, ByteSpan, ChangeStatus, ContentDigest, DiffOptions, DisplayRowIndex, EolKind,
     FileIdentity, GenerationId, LineNumber, LineStats, RelPath, Side, StableLineAnchor,

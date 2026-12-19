@@ -68,7 +68,11 @@ Engineers conducting code reviews locally face an awkward split between two cate
 
 ### 3.3 Navigation, Search & Noise Controls
 
-- **FR-13 (Changed-File Explorer & Filtering):** For multi-file comparisons (Git and directory diffs), `diffed` must provide a navigable file list/tree showing each entry's status badge (added, modified, deleted, renamed, untracked, type-changed) and line-change counts (`+N / -M`), with instant filtering by path substring/glob and change status.
+- **FR-13 (Changed-File Directory Tree Explorer & Filtering):** For multi-file comparisons (Git and directory diffs), `diffed` must present changed entries as a collapsible directory tree (default, with a 1-click toggle to a flat list) supporting:
+  - Single-child directory compaction (e.g., `crates/diffed-core/src` collapsed to one row).
+  - Status badges (`A`, `M`, `D`, `R`, `C`, `?`, `T`, `=`) and per-file diff stats (`+N / -M`).
+  - Clear representation of removed and renamed items: deleted files shown in-place with red `D` styling (and wholly-deleted directories marked with `D`), same-directory renames shown as `old.rs → new.rs`, single cross-directory moves annotated with `← old/dir`, and whole moved directories (2+ files sharing the same old directory prefix) annotated directly on the directory row without duplicate entries.
+  - Folder-level review rollups (`✓` when all descendants are reviewed, `!` when any descendant changed since review, or `X/Y` partial count) and instant path filtering (auto-expanding matching folders while filtering).
 - **FR-14 (Keyboard-First Navigation & Active Hunk Indication):** Users must be able to navigate entirely by keyboard: next/previous hunk (auto-focusing Hunk 1 on file open, stopping at the first/last hunk with boundary-aware controls, and visually marking the active hunk across the diff rows and overview bar), next/previous file, jump to first/last hunk, toggle file reviewed state, focus file filter, focus commit/target selector, and step next/previous commit in range mode.
 - **FR-15 (In-Diff Text Search):** Users must be able to search for text within the active file diff (`Ctrl+F` / `Cmd+F`), highlighting all matches across left and right panes, showing current match index and total match count, and stepping forward/backward through matches. Jumping to a match inside a collapsed unchanged region must automatically expand that region.
 - **FR-16 (Diff Noise Controls):** Users must be able to toggle:
