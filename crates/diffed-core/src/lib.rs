@@ -20,7 +20,7 @@ pub use context::fold_context_header;
 pub use diff::{
     AlignedRow, AlignedRowKind, BinaryDiffSummary, DiffHunk, DiffWarnings, FileDiffBody,
     OverviewBand, SideLine, SourceLine, TextDiff, compute_file_diff, compute_file_diff_with_path,
-    compute_intraline_spans, is_likely_binary, split_lines,
+    compute_intraline_spans, compute_intraline_spans_bounded, is_likely_binary, split_lines,
 };
 pub use fold::{DisplayRow, FoldProjection, FoldSegment};
 pub use highlight::{

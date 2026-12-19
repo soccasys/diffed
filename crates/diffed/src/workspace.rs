@@ -1,30 +1,30 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use diffed_core::{
-    AlignedRow, AlignedRowIndex, AlignedRowKind, ChangeStatus, ChangedFileEntry, CommitInfo,
-    ComparisonTarget, DiffOptions, DiffSearchState, DiffSnapshot, DiffSource, DiffWatcher,
-    DisplayRow, DisplayRowIndex, FileDiffBody, FileIdentity, FileReviewStatus, FileTreeRow,
-    FoldProjection, GenerationId, GitDiffSource, GitRefInfo, GitRefKind, HighlightedDiff,
-    IMAGE_PANE_PADDING, ImageBackdrop, ImageDimensions, ImageViewportState, ImageZoomMode,
-    PendingScope, RangeSemantics, RangeViewMode, RelPath, ReviewState, Side, SideLine, ThemeKind,
-    WatchSignal, WatchStatus, WhitespaceMode, ancestor_dir_prefixes, build_file_tree,
-    compute_file_diff_with_path, fold_context_header, highlight_text_diff_cancellable, is_svg_pair,
-    merge_styled_runs, open_source_for_target, parse_git_spec_target, tree_file_order,
-    warm_syntax_assets,
+    AlignedRow, AlignedRowIndex, AlignedRowKind, ByteSpan, ChangeStatus, ChangedFileEntry,
+    CommitInfo, ComparisonTarget, DiffOptions, DiffSearchState, DiffSnapshot, DiffSource,
+    DiffWatcher, DisplayRow, DisplayRowIndex, FileDiffBody, FileIdentity, FileReviewStatus,
+    FileTreeRow, FoldProjection, GenerationId, GitDiffSource, GitRefInfo, GitRefKind,
+    HighlightedDiff, IMAGE_PANE_PADDING, ImageBackdrop, ImageDimensions, ImageViewportState,
+    ImageZoomMode, PendingScope, RangeSemantics, RangeViewMode, RelPath, ReviewState, Side,
+    SideLine, ThemeKind, WatchSignal, WatchStatus, WhitespaceMode, ancestor_dir_prefixes,
+    build_file_tree, compute_file_diff_with_path, compute_intraline_spans_bounded,
+    fold_context_header, highlight_text_diff_cancellable, is_svg_pair, merge_styled_runs,
+    open_source_for_target, parse_git_spec_target, tree_file_order, warm_syntax_assets,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Bounds, Context, FocusHandle, Focusable, FontStyle, FontWeight,
-    HighlightStyle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Render,
-    ScrollDelta, ScrollEvent, ScrollStrategy, SharedString, Styled as _, StyledText,
+    HighlightStyle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, KeyUpEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder,
+    Pixels, Render, ScrollDelta, ScrollEvent, ScrollStrategy, SharedString, Styled as _, StyledText,
     UniformListScrollHandle, Window, actions, canvas, div, fill, img, point, px, size, uniform_list,
 };
 
@@ -45,6 +45,310 @@ use crate::window_chrome::{
 /// zero horizontal gaps.
 const DIFF_ROW_HEIGHT: f32 = 22.0;
 
+/// Duration of a `d` / `u` half-page ease-out glide.
+const SMOOTH_HALF_PAGE_DURATION_SECS: f32 = 0.135;
+
+/// Tuning parameters for one axis of [`SmoothScrollState`].
+#[derive(Debug, Clone, Copy)]
+struct SmoothScrollConfig {
+    /// Fundamental grid unit to snap onto (e.g. `DIFF_ROW_HEIGHT` vertically, `1.0` char horizontally).
+    unit_step: f32,
+    /// Single-tap distance in grid units.
+    tap_units: f32,
+    /// Single-tap ease-out duration in seconds.
+    tap_duration_secs: f32,
+    /// Hold time before transitioning into steady continuous cruising.
+    hold_delay_secs: f32,
+    /// Steady cruising speed in position units per second.
+    cruise_speed_per_sec: f32,
+    /// Ease-out braking duration on key release in seconds.
+    stop_duration_secs: f32,
+}
+
+const VERTICAL_SCROLL_CFG: SmoothScrollConfig = SmoothScrollConfig {
+    unit_step: DIFF_ROW_HEIGHT,
+    tap_units: 3.0,
+    tap_duration_secs: 0.11,
+    hold_delay_secs: 0.11,
+    cruise_speed_per_sec: 30.0 * DIFF_ROW_HEIGHT,
+    stop_duration_secs: 0.105,
+};
+
+const HORIZONTAL_SCROLL_CFG: SmoothScrollConfig = SmoothScrollConfig {
+    unit_step: 1.0,
+    tap_units: 8.0,
+    tap_duration_secs: 0.095,
+    hold_delay_secs: 0.11,
+    cruise_speed_per_sec: 64.0,
+    stop_duration_secs: 0.09,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScrollDirection {
+    /// Positive axis direction (Down for `↓`/`PageDown`, Right for `→`).
+    Down,
+    /// Negative axis direction (Up for `↑`/`PageUp`, Left for `←`).
+    Up,
+}
+
+impl ScrollDirection {
+    fn sign(self) -> f32 {
+        match self {
+            Self::Down => 1.0,
+            Self::Up => -1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+enum SmoothScrollPhase {
+    #[default]
+    Idle,
+    Glide {
+        start_pos: f32,
+        target_pos: f32,
+        elapsed_secs: f32,
+        duration_secs: f32,
+    },
+    Cruise {
+        dir: ScrollDirection,
+        speed: f32,
+    },
+}
+
+/// Deterministic frame-rate-independent smooth scroll state machine for arrow keys and `PageUp`/`PageDown`.
+///
+/// Supports snappy eased single taps (accumulating rapid taps), stutter-free continuous cruising
+/// while held (ignoring OS key-repeat), and tight ease-out braking onto exact grid boundaries
+/// (lines vertically, character columns horizontally) on key release.
+#[derive(Debug, Default)]
+struct SmoothScrollState {
+    held_down: bool,
+    held_up: bool,
+    active_hold: Option<(ScrollDirection, f32)>,
+    phase: SmoothScrollPhase,
+    last_frame: Option<Instant>,
+    frame_scheduled: bool,
+}
+
+impl SmoothScrollState {
+    fn is_animating(&self) -> bool {
+        !matches!(self.phase, SmoothScrollPhase::Idle) || self.active_hold.is_some()
+    }
+
+    fn stop(&mut self) {
+        self.held_down = false;
+        self.held_up = false;
+        self.active_hold = None;
+        self.phase = SmoothScrollPhase::Idle;
+        self.last_frame = None;
+    }
+
+    fn snap_to_unit(
+        pos: f32,
+        dir: ScrollDirection,
+        max_pos: f32,
+        unit_step: f32,
+        snap: bool,
+    ) -> f32 {
+        let clamped = pos.clamp(0.0, max_pos);
+        if !snap || max_pos <= 0.0 || unit_step <= 0.0 {
+            return clamped;
+        }
+        let snapped = match dir {
+            ScrollDirection::Down => (clamped / unit_step).ceil() * unit_step,
+            ScrollDirection::Up => (clamped / unit_step).floor() * unit_step,
+        };
+        snapped.clamp(0.0, max_pos)
+    }
+
+    fn snap_nearest_unit(pos: f32, max_pos: f32, unit_step: f32, snap: bool) -> f32 {
+        let clamped = pos.clamp(0.0, max_pos);
+        if !snap || max_pos <= 0.0 || unit_step <= 0.0 {
+            return clamped;
+        }
+        ((clamped / unit_step).round() * unit_step).clamp(0.0, max_pos)
+    }
+
+    /// Starts (or accumulates) an eased glide by `delta` in `dir`, landing on a grid boundary.
+    #[allow(clippy::too_many_arguments)]
+    fn trigger_step(
+        &mut self,
+        dir: ScrollDirection,
+        delta: f32,
+        duration_secs: f32,
+        cur_pos: f32,
+        max_pos: f32,
+        unit_step: f32,
+        snap: bool,
+    ) {
+        let base_pos = match self.phase {
+            SmoothScrollPhase::Glide {
+                start_pos,
+                target_pos,
+                ..
+            } if (target_pos - start_pos) * dir.sign() > 0.0 => target_pos,
+            _ => cur_pos,
+        };
+        let raw_target = base_pos + dir.sign() * delta;
+        let target_pos = Self::snap_nearest_unit(raw_target, max_pos, unit_step, snap);
+        if (target_pos - cur_pos).abs() < 0.05 {
+            self.phase = SmoothScrollPhase::Idle;
+            return;
+        }
+        self.phase = SmoothScrollPhase::Glide {
+            start_pos: cur_pos,
+            target_pos,
+            elapsed_secs: 0.0,
+            duration_secs,
+        };
+    }
+
+    /// Handles initial press (`!is_held`) of a directional arrow key.
+    fn press_hold_key(
+        &mut self,
+        dir: ScrollDirection,
+        cur_pos: f32,
+        max_pos: f32,
+        cfg: SmoothScrollConfig,
+        snap: bool,
+    ) {
+        match dir {
+            ScrollDirection::Down => self.held_down = true,
+            ScrollDirection::Up => self.held_up = true,
+        }
+        self.active_hold = Some((dir, 0.0));
+        self.trigger_step(
+            dir,
+            cfg.tap_units * cfg.unit_step,
+            cfg.tap_duration_secs,
+            cur_pos,
+            max_pos,
+            cfg.unit_step,
+            snap,
+        );
+    }
+
+    /// Handles `KeyUpEvent` for a directional hold key, smoothly braking onto the next grid
+    /// boundary when releasing from continuous cruise.
+    fn release_hold_key(
+        &mut self,
+        dir: ScrollDirection,
+        cur_pos: f32,
+        max_pos: f32,
+        cfg: SmoothScrollConfig,
+        snap: bool,
+    ) {
+        match dir {
+            ScrollDirection::Down => self.held_down = false,
+            ScrollDirection::Up => self.held_up = false,
+        }
+
+        let fallback_dir = match dir {
+            ScrollDirection::Down if self.held_up => Some(ScrollDirection::Up),
+            ScrollDirection::Up if self.held_down => Some(ScrollDirection::Down),
+            _ => None,
+        };
+        if let Some(other) = fallback_dir {
+            self.active_hold = Some((other, 0.0));
+            if matches!(self.phase, SmoothScrollPhase::Cruise { .. }) {
+                self.phase = SmoothScrollPhase::Cruise {
+                    dir: other,
+                    speed: cfg.cruise_speed_per_sec * 0.5,
+                };
+            }
+            return;
+        }
+
+        if self.active_hold.is_some_and(|(d, _)| d == dir) {
+            self.active_hold = None;
+        }
+
+        if let SmoothScrollPhase::Cruise { dir: cdir, speed } = self.phase
+            && cdir == dir
+        {
+            let brake = (speed * 0.055).clamp(cfg.unit_step, cfg.unit_step * 2.0);
+            let raw_stop = (cur_pos + cdir.sign() * brake).clamp(0.0, max_pos);
+            let target_pos = Self::snap_to_unit(raw_stop, cdir, max_pos, cfg.unit_step, snap);
+            if (target_pos - cur_pos).abs() < 0.05 {
+                self.phase = SmoothScrollPhase::Idle;
+            } else {
+                self.phase = SmoothScrollPhase::Glide {
+                    start_pos: cur_pos,
+                    target_pos,
+                    elapsed_secs: 0.0,
+                    duration_secs: cfg.stop_duration_secs,
+                };
+            }
+        }
+    }
+
+    /// Advances the scroll animation by `dt_secs` and returns the new clamped position (`>= 0.0`).
+    fn step(&mut self, dt_secs: f32, cur_pos: f32, max_pos: f32, cfg: SmoothScrollConfig) -> f32 {
+        let dt = dt_secs.clamp(0.0, 0.05);
+
+        if let Some((hold_dir, held_elapsed)) = &mut self.active_hold {
+            *held_elapsed += dt;
+            let dir = *hold_dir;
+            if *held_elapsed >= cfg.hold_delay_secs
+                && !matches!(self.phase, SmoothScrollPhase::Cruise { dir: d, .. } if d == dir)
+            {
+                let initial_speed = match self.phase {
+                    SmoothScrollPhase::Glide {
+                        start_pos,
+                        target_pos,
+                        elapsed_secs,
+                        duration_secs,
+                    } if duration_secs > 0.0 => {
+                        let u = (elapsed_secs / duration_secs).clamp(0.0, 1.0);
+                        let inst = 3.0 * (1.0 - u).powi(2) * (target_pos - start_pos).abs()
+                            / duration_secs;
+                        inst.clamp(cfg.cruise_speed_per_sec * 0.45, cfg.cruise_speed_per_sec)
+                    }
+                    _ => cfg.cruise_speed_per_sec * 0.5,
+                };
+                self.phase = SmoothScrollPhase::Cruise {
+                    dir,
+                    speed: initial_speed,
+                };
+            }
+        }
+
+        match &mut self.phase {
+            SmoothScrollPhase::Idle => cur_pos.clamp(0.0, max_pos),
+            SmoothScrollPhase::Glide {
+                start_pos,
+                target_pos,
+                elapsed_secs,
+                duration_secs,
+            } => {
+                *elapsed_secs += dt;
+                let u = if *duration_secs <= 0.0 {
+                    1.0
+                } else {
+                    (*elapsed_secs / *duration_secs).clamp(0.0, 1.0)
+                };
+                let eased = 1.0 - (1.0 - u).powi(3);
+                let next = (*start_pos + (*target_pos - *start_pos) * eased).clamp(0.0, max_pos);
+                let finished = u >= 1.0 || (next - *target_pos).abs() < 0.05;
+                if finished {
+                    let final_pos = target_pos.clamp(0.0, max_pos);
+                    self.phase = SmoothScrollPhase::Idle;
+                    final_pos
+                } else {
+                    next
+                }
+            }
+            SmoothScrollPhase::Cruise { dir, speed } => {
+                let target_speed = cfg.cruise_speed_per_sec;
+                let alpha = 1.0 - (-dt / 0.05).exp();
+                *speed += (target_speed - *speed) * alpha;
+                (cur_pos + dir.sign() * (*speed) * dt).clamp(0.0, max_pos)
+            }
+        }
+    }
+}
+
 actions!(
     diffed,
     [
@@ -57,6 +361,8 @@ actions!(
         NextCommit,
         PrevCommit,
         ToggleReviewed,
+        ToggleHideReviewed,
+        ToggleFileTree,
         OpenSearch,
         NextSearchMatch,
         PrevSearchMatch,
@@ -65,7 +371,9 @@ actions!(
         Reload,
         ToggleFold,
         CycleWhitespace,
+        CycleSyntaxIntensity,
         ToggleTheme,
+        ToggleHelp,
         CloseOverlay,
         QuitApp,
     ]
@@ -110,19 +418,15 @@ pub fn register_keybindings(cx: &mut App) {
     const QUIT_KEY: &str = "ctrl-q";
 
     cx.bind_keys([
+        // Chorded / special shortcuts active across the workspace
         KeyBinding::new("alt-down", NextHunk, Some("Workspace")),
         KeyBinding::new("alt-up", PrevHunk, Some("Workspace")),
-        KeyBinding::new("n", NextHunk, Some("Workspace")),
-        KeyBinding::new("p", PrevHunk, Some("Workspace")),
         KeyBinding::new("home", FirstHunk, Some("Workspace")),
         KeyBinding::new("end", LastHunk, Some("Workspace")),
-        KeyBinding::new("]", NextFile, Some("Workspace")),
-        KeyBinding::new("[", PrevFile, Some("Workspace")),
         KeyBinding::new("alt-right", NextFile, Some("Workspace")),
         KeyBinding::new("alt-left", PrevFile, Some("Workspace")),
         KeyBinding::new(NEXT_COMMIT, NextCommit, Some("Workspace")),
         KeyBinding::new(PREV_COMMIT, PrevCommit, Some("Workspace")),
-        KeyBinding::new("r", ToggleReviewed, Some("Workspace")),
         KeyBinding::new(OPEN_SEARCH, OpenSearch, Some("Workspace")),
         KeyBinding::new("f3", NextSearchMatch, Some("Workspace")),
         KeyBinding::new("shift-f3", PrevSearchMatch, Some("Workspace")),
@@ -130,11 +434,18 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new(FOCUS_FILTER, FocusFileFilter, Some("Workspace")),
         KeyBinding::new("f5", Reload, Some("Workspace")),
         KeyBinding::new(RELOAD_KEY, Reload, Some("Workspace")),
-        KeyBinding::new("z", ToggleFold, Some("Workspace")),
-        KeyBinding::new("w", CycleWhitespace, Some("Workspace")),
-        KeyBinding::new("t", ToggleTheme, Some("Workspace")),
         KeyBinding::new("escape", CloseOverlay, Some("Workspace")),
         KeyBinding::new(QUIT_KEY, QuitApp, Some("Workspace")),
+        // Single-letter shortcuts active only in `Nav` mode
+        // (suppressed whenever any text input or modal overlay is open)
+        KeyBinding::new("r", ToggleReviewed, Some("Nav")),
+        KeyBinding::new("x", ToggleFileTree, Some("Nav")),
+        KeyBinding::new("f", FocusFileFilter, Some("Nav")),
+        KeyBinding::new("o", OpenTargetPicker, Some("Nav")),
+        KeyBinding::new("z", ToggleFold, Some("Nav")),
+        KeyBinding::new("w", CycleWhitespace, Some("Nav")),
+        KeyBinding::new("s", CycleSyntaxIntensity, Some("Nav")),
+        KeyBinding::new("t", ToggleTheme, Some("Nav")),
     ]);
 }
 
@@ -175,6 +486,8 @@ enum RefSlot {
     Target,
 }
 
+type IntralinePair = (Vec<ByteSpan>, Vec<ByteSpan>);
+
 /// Complete computed state for the currently selected file.
 struct ActiveFileState {
     entry: ChangedFileEntry,
@@ -186,6 +499,9 @@ struct ActiveFileState {
     search: DiffSearchState,
     active_hunk_index: Option<usize>,
     max_line_chars: usize,
+    /// On-demand cache for modified rows whose intraline spans were deferred past the eager budget.
+    intraline_cache: RefCell<HashMap<AlignedRowIndex, IntralinePair>>,
+    lazy_intraline_skipped_long_line: Cell<bool>,
 }
 
 /// Root GPUI view orchestrating comparison targets, commits + files sidebar, side-by-side
@@ -226,7 +542,10 @@ pub struct WorkspaceView {
     active_file: Option<ActiveFileState>,
     highlight_cancel: Arc<AtomicBool>,
     diff_scroll: UniformListScrollHandle,
+    smooth_scroll: SmoothScrollState,
+    smooth_hscroll: SmoothScrollState,
     horizontal_offset_chars: usize,
+    horizontal_scroll_pos: f32,
 
     // Synchronized side-by-side image diff viewport state
     image_viewport: ImageViewportState,
@@ -237,6 +556,7 @@ pub struct WorkspaceView {
     // UI overlays & interactive inputs
     active_input: ActiveInput,
     view_menu_open: bool,
+    help_open: bool,
     search_open: bool,
     search_query: String,
     search_case_sensitive: bool,
@@ -313,7 +633,10 @@ impl WorkspaceView {
             active_file: None,
             highlight_cancel: Arc::new(AtomicBool::new(false)),
             diff_scroll: UniformListScrollHandle::new(),
+            smooth_scroll: SmoothScrollState::default(),
+            smooth_hscroll: SmoothScrollState::default(),
             horizontal_offset_chars: 0,
+            horizontal_scroll_pos: 0.0,
 
             image_viewport: ImageViewportState::default(),
             image_pane_size: Rc::new(Cell::new((600.0, 480.0))),
@@ -326,6 +649,7 @@ impl WorkspaceView {
                 ActiveInput::None
             },
             view_menu_open: false,
+            help_open: false,
             search_open: false,
             search_query: String::new(),
             search_case_sensitive: false,
@@ -383,13 +707,16 @@ impl WorkspaceView {
             self.selected_file_id = None;
             self.clear_active_file(cx);
             self.horizontal_offset_chars = 0;
+            self.horizontal_scroll_pos = 0.0;
             self.image_viewport.reset_for_new_file();
             self.image_drag_last = None;
             self.svg_source_mode = false;
         }
+        self.stop_smooth_scroll();
         self.commit_body_expanded = false;
         self.picker_open = false;
         self.view_menu_open = false;
+        self.help_open = false;
         self.active_input = ActiveInput::None;
         self.error_banner = None;
 
@@ -752,6 +1079,7 @@ impl WorkspaceView {
         self.horizontal_offset_chars = self
             .horizontal_offset_chars
             .min(max_line_chars.saturating_sub(20));
+        self.horizontal_scroll_pos = self.horizontal_offset_chars as f32;
 
         let initial_hunk = match &body {
             FileDiffBody::Text(td) if !td.hunks.is_empty() => Some(0),
@@ -768,6 +1096,8 @@ impl WorkspaceView {
             search,
             active_hunk_index: initial_hunk,
             max_line_chars,
+            intraline_cache: RefCell::new(HashMap::new()),
+            lazy_intraline_skipped_long_line: Cell::new(false),
         });
         cx.notify();
     }
@@ -907,9 +1237,11 @@ impl WorkspaceView {
         if self.selected_file_id.as_ref() == Some(&id) {
             return;
         }
+        self.stop_smooth_scroll();
         self.reveal_file_in_tree(&id);
         self.selected_file_id = Some(id);
         self.horizontal_offset_chars = 0;
+        self.horizontal_scroll_pos = 0.0;
         self.diff_options.force_large = false;
         self.svg_source_mode = false;
         self.image_viewport.reset_for_new_file();
@@ -967,6 +1299,7 @@ impl WorkspaceView {
                 }
             }
         };
+        self.smooth_scroll.stop();
         af.active_hunk_index = Some(next_idx);
         let start_row = td.hunks[next_idx].start_row;
         if let Some(disp) = af.fold.ensure_aligned_row_visible(start_row) {
@@ -1002,6 +1335,7 @@ impl WorkspaceView {
         if td.hunks.is_empty() {
             return;
         }
+        self.smooth_scroll.stop();
         let idx = if first { 0 } else { td.hunks.len() - 1 };
         af.active_hunk_index = Some(idx);
         let start_row = td.hunks[idx].start_row;
@@ -1208,13 +1542,280 @@ impl WorkspaceView {
         self.set_theme(next, cx);
     }
 
-    fn pan_horizontal(&mut self, delta_chars: isize, cx: &mut Context<Self>) {
-        let max_offset = self
-            .active_file
+    fn cycle_syntax_intensity(&mut self, cx: &mut Context<Self>) {
+        self.syntax_intensity = self.syntax_intensity.next();
+        cx.notify();
+    }
+
+    fn toggle_hide_reviewed(&mut self, cx: &mut Context<Self>) {
+        self.hide_reviewed = !self.hide_reviewed;
+        self.scroll_selected_file_into_view();
+        cx.notify();
+    }
+
+    fn toggle_file_tree(&mut self, cx: &mut Context<Self>) {
+        self.file_tree_mode = !self.file_tree_mode;
+        self.scroll_selected_file_into_view();
+        cx.notify();
+    }
+
+    fn toggle_help(&mut self, cx: &mut Context<Self>) {
+        self.stop_smooth_scroll();
+        self.view_menu_open = false;
+        self.picker_open = false;
+        self.help_open = !self.help_open;
+        if self.help_open {
+            self.active_input = ActiveInput::None;
+        }
+        cx.notify();
+    }
+
+    fn open_search(&mut self, cx: &mut Context<Self>) {
+        self.stop_smooth_scroll();
+        self.view_menu_open = false;
+        self.help_open = false;
+        self.picker_open = false;
+        self.search_open = true;
+        self.active_input = ActiveInput::SearchQuery;
+        cx.notify();
+    }
+
+    fn stop_smooth_scroll(&mut self) {
+        self.smooth_scroll.stop();
+        self.smooth_hscroll.stop();
+    }
+
+    fn diff_scroll_pos_and_max(&self) -> (f32, f32) {
+        let state = self.diff_scroll.0.borrow();
+        let base = &state.base_handle;
+        let cur = (-f32::from(base.offset().y)).max(0.0);
+        let max = f32::from(base.max_offset().y).max(0.0);
+        (cur, max)
+    }
+
+    fn set_diff_scroll_pos(&self, pos: f32) {
+        let state = self.diff_scroll.0.borrow();
+        let base = &state.base_handle;
+        let current_x = base.offset().x;
+        let max_y = f32::from(base.max_offset().y).max(0.0);
+        base.set_offset(point(current_x, px(-pos.clamp(0.0, max_y))));
+    }
+
+    fn max_horizontal_offset_chars(&self) -> usize {
+        self.active_file
             .as_ref()
-            .map_or(0, |af| af.max_line_chars.saturating_sub(24));
+            .map_or(0, |af| af.max_line_chars.saturating_sub(24))
+    }
+
+    fn press_smooth_scroll(
+        &mut self,
+        dir: ScrollDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_viewing_image() {
+            let (left_dims, right_dims) = self.active_image_dims();
+            let pane_size = self.image_pane_size.get();
+            self.image_viewport.pan_by(
+                (0.0, -dir.sign() * 84.0),
+                left_dims,
+                right_dims,
+                pane_size,
+                IMAGE_PANE_PADDING,
+            );
+            cx.notify();
+            return;
+        }
+        let (cur_pos, max_pos) = self.diff_scroll_pos_and_max();
+        self.smooth_scroll
+            .press_hold_key(dir, cur_pos, max_pos, VERTICAL_SCROLL_CFG, true);
+        self.schedule_smooth_scroll_frame(window, cx);
+    }
+
+    fn release_smooth_scroll(
+        &mut self,
+        dir: ScrollDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.smooth_scroll.held_down && !self.smooth_scroll.held_up {
+            return;
+        }
+        let (cur_pos, max_pos) = self.diff_scroll_pos_and_max();
+        self.smooth_scroll
+            .release_hold_key(dir, cur_pos, max_pos, VERTICAL_SCROLL_CFG, true);
+        if self.smooth_scroll.is_animating() || self.smooth_hscroll.is_animating() {
+            self.schedule_smooth_scroll_frame(window, cx);
+        }
+    }
+
+    fn press_smooth_hscroll(
+        &mut self,
+        dir: ScrollDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_viewing_image() {
+            let (left_dims, right_dims) = self.active_image_dims();
+            let pane_size = self.image_pane_size.get();
+            self.image_viewport.pan_by(
+                (-dir.sign() * 84.0, 0.0),
+                left_dims,
+                right_dims,
+                pane_size,
+                IMAGE_PANE_PADDING,
+            );
+            cx.notify();
+            return;
+        }
+        let max_pos = self.max_horizontal_offset_chars() as f32;
+        if max_pos <= 0.0 {
+            return;
+        }
+        let cur_pos = self.horizontal_scroll_pos.clamp(0.0, max_pos);
+        self.smooth_hscroll
+            .press_hold_key(dir, cur_pos, max_pos, HORIZONTAL_SCROLL_CFG, true);
+        self.schedule_smooth_scroll_frame(window, cx);
+    }
+
+    fn release_smooth_hscroll(
+        &mut self,
+        dir: ScrollDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.smooth_hscroll.held_down && !self.smooth_hscroll.held_up {
+            return;
+        }
+        let max_pos = self.max_horizontal_offset_chars() as f32;
+        let cur_pos = self.horizontal_scroll_pos.clamp(0.0, max_pos);
+        self.smooth_hscroll
+            .release_hold_key(dir, cur_pos, max_pos, HORIZONTAL_SCROLL_CFG, true);
+        if self.smooth_scroll.is_animating() || self.smooth_hscroll.is_animating() {
+            self.schedule_smooth_scroll_frame(window, cx);
+        }
+    }
+
+    fn trigger_smooth_half_page(
+        &mut self,
+        dir: ScrollDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_viewing_image() {
+            let (left_dims, right_dims) = self.active_image_dims();
+            let pane_size = self.image_pane_size.get();
+            self.image_viewport.pan_by(
+                (0.0, -dir.sign() * (pane_size.1 * 0.45).max(160.0)),
+                left_dims,
+                right_dims,
+                pane_size,
+                IMAGE_PANE_PADDING,
+            );
+            cx.notify();
+            return;
+        }
+        let half_px = {
+            let state = self.diff_scroll.0.borrow();
+            let h = f32::from(state.base_handle.bounds().size.height);
+            if h > DIFF_ROW_HEIGHT * 4.0 {
+                ((h / DIFF_ROW_HEIGHT) * 0.5).round().max(6.0) * DIFF_ROW_HEIGHT
+            } else {
+                15.0 * DIFF_ROW_HEIGHT
+            }
+        };
+        let (cur_pos, max_pos) = self.diff_scroll_pos_and_max();
+        self.smooth_scroll.trigger_step(
+            dir,
+            half_px,
+            SMOOTH_HALF_PAGE_DURATION_SECS,
+            cur_pos,
+            max_pos,
+            VERTICAL_SCROLL_CFG.unit_step,
+            true,
+        );
+        self.schedule_smooth_scroll_frame(window, cx);
+    }
+
+    fn schedule_smooth_scroll_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let any_active = self.smooth_scroll.is_animating() || self.smooth_hscroll.is_animating();
+        if self.smooth_scroll.frame_scheduled || !any_active {
+            return;
+        }
+        self.smooth_scroll.frame_scheduled = true;
+        self.smooth_scroll.last_frame.get_or_insert_with(Instant::now);
+        cx.on_next_frame(window, |this, window, cx| {
+            this.tick_smooth_scroll(window, cx);
+        });
+    }
+
+    fn tick_smooth_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.smooth_scroll.frame_scheduled = false;
+
+        // Safety guard: never keep scrolling if the window lost focus or an overlay/input opened.
+        if !window.is_window_active()
+            || self.picker_open
+            || self.help_open
+            || self.view_menu_open
+            || self.active_input != ActiveInput::None
+            || self.is_viewing_image()
+        {
+            self.stop_smooth_scroll();
+            return;
+        }
+
+        let now = Instant::now();
+        let dt = self
+            .smooth_scroll
+            .last_frame
+            .replace(now)
+            .map_or(1.0 / 60.0, |prev| {
+                now.saturating_duration_since(prev).as_secs_f32()
+            });
+
+        let mut changed = false;
+
+        if self.smooth_scroll.is_animating() {
+            let (cur_pos, max_pos) = self.diff_scroll_pos_and_max();
+            let next_pos = self
+                .smooth_scroll
+                .step(dt, cur_pos, max_pos, VERTICAL_SCROLL_CFG);
+            if (next_pos - cur_pos).abs() > 0.01 {
+                self.set_diff_scroll_pos(next_pos);
+                changed = true;
+            }
+        }
+
+        if self.smooth_hscroll.is_animating() {
+            let max_h = self.max_horizontal_offset_chars() as f32;
+            let cur_h = self.horizontal_scroll_pos.clamp(0.0, max_h);
+            let next_h = self
+                .smooth_hscroll
+                .step(dt, cur_h, max_h, HORIZONTAL_SCROLL_CFG);
+            self.horizontal_scroll_pos = next_h;
+            let next_cols = next_h.round().clamp(0.0, max_h) as usize;
+            if next_cols != self.horizontal_offset_chars {
+                self.horizontal_offset_chars = next_cols;
+                changed = true;
+            }
+        }
+
+        if changed {
+            cx.notify();
+        }
+
+        if self.smooth_scroll.is_animating() || self.smooth_hscroll.is_animating() {
+            self.schedule_smooth_scroll_frame(window, cx);
+        } else {
+            self.smooth_scroll.last_frame = None;
+        }
+    }
+
+    fn pan_horizontal(&mut self, delta_chars: isize, cx: &mut Context<Self>) {
+        let max_offset = self.max_horizontal_offset_chars();
         let next = (self.horizontal_offset_chars as isize + delta_chars)
             .clamp(0, max_offset as isize) as usize;
+        self.horizontal_scroll_pos = next as f32;
         if next != self.horizontal_offset_chars {
             self.horizontal_offset_chars = next;
             cx.notify();
@@ -1222,6 +1823,9 @@ impl WorkspaceView {
     }
 
     fn handle_diff_scroll_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        if self.smooth_scroll.is_animating() || self.smooth_hscroll.is_animating() {
+            self.stop_smooth_scroll();
+        }
         let (dx, dy) = match event.delta {
             ScrollDelta::Pixels(p) => (f32::from(p.x) / 8.0, f32::from(p.y) / 8.0),
             ScrollDelta::Lines(p) => (p.x * 4.0, p.y * 4.0),
@@ -1287,7 +1891,9 @@ impl WorkspaceView {
     }
 
     fn open_target_picker(&mut self, cx: &mut Context<Self>) {
+        self.stop_smooth_scroll();
         self.view_menu_open = false;
+        self.help_open = false;
         self.picker_open = true;
         self.picker_range_anchor = None;
         self.picker_commit_filter.clear();
@@ -1691,6 +2297,21 @@ impl WorkspaceView {
         self.image_drag_last = None;
     }
 
+    fn handle_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event.keystroke.key.as_str() {
+            "down" => self.release_smooth_scroll(ScrollDirection::Down, window, cx),
+            "up" => self.release_smooth_scroll(ScrollDirection::Up, window, cx),
+            "right" => self.release_smooth_hscroll(ScrollDirection::Down, window, cx),
+            "left" => self.release_smooth_hscroll(ScrollDirection::Up, window, cx),
+            _ => {}
+        }
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -1698,36 +2319,141 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.active_input == ActiveInput::None {
+            let key = event.keystroke.key.as_str();
+            let key_char = event.keystroke.key_char.as_deref();
+            let has_alt = event.keystroke.modifiers.alt;
+            let has_cmd_or_ctrl =
+                event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+            let is_question = !has_alt && !has_cmd_or_ctrl && (key_char == Some("?") || key == "?");
+
             if self.picker_open {
                 return;
             }
-            let key = event.keystroke.key.as_str();
-            let has_alt = event.keystroke.modifiers.alt;
-            let has_cmd_or_ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+            if self.help_open {
+                if is_question {
+                    self.help_open = false;
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            if self.view_menu_open {
+                if is_question {
+                    self.toggle_help(cx);
+                    cx.stop_propagation();
+                }
+                return;
+            }
+
+            if is_question {
+                self.toggle_help(cx);
+                cx.stop_propagation();
+                return;
+            }
+
+            if !has_alt && !has_cmd_or_ctrl {
+                match key_char.or(Some(key)) {
+                    Some("/") => {
+                        self.open_search(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    Some(">") => {
+                        self.step_range_commit(1, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    Some("<") => {
+                        self.step_range_commit(-1, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    Some("g") => {
+                        self.jump_hunk_edge(true, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    Some("G") => {
+                        self.jump_hunk_edge(false, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    Some("R") => {
+                        self.toggle_hide_reviewed(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ => {}
+                }
+
+                if !event.keystroke.modifiers.shift {
+                    match key {
+                        "down" => {
+                            if !event.is_held {
+                                self.press_smooth_scroll(ScrollDirection::Down, window, cx);
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "up" => {
+                            if !event.is_held {
+                                self.press_smooth_scroll(ScrollDirection::Up, window, cx);
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "right" => {
+                            if !event.is_held {
+                                self.press_smooth_hscroll(ScrollDirection::Down, window, cx);
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "left" => {
+                            if !event.is_held {
+                                self.press_smooth_hscroll(ScrollDirection::Up, window, cx);
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "pagedown" => {
+                            self.trigger_smooth_half_page(ScrollDirection::Down, window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "pageup" => {
+                            self.trigger_smooth_half_page(ScrollDirection::Up, window, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+            }
 
             if self.is_viewing_image() && !has_alt {
-                match key {
-                    "+" | "=" => {
+                match key_char.or(Some(key)) {
+                    Some("+") | Some("=") => {
                         self.image_zoom_in(cx);
                         cx.stop_propagation();
                         return;
                     }
-                    "-" => {
+                    Some("-") => {
                         self.image_zoom_out(cx);
                         cx.stop_propagation();
                         return;
                     }
-                    "0" => {
+                    Some("0") => {
                         self.image_set_fit(cx);
                         cx.stop_propagation();
                         return;
                     }
-                    "1" if !has_cmd_or_ctrl => {
+                    Some("1") if !has_cmd_or_ctrl => {
                         self.image_set_actual_size(cx);
                         cx.stop_propagation();
                         return;
                     }
-                    "b" if !has_cmd_or_ctrl => {
+                    Some("b") if !has_cmd_or_ctrl => {
                         self.image_cycle_backdrop(cx);
                         cx.stop_propagation();
                         return;
@@ -1736,7 +2462,7 @@ impl WorkspaceView {
                 }
             }
 
-            if key == "v"
+            if (key_char == Some("v") || key == "v")
                 && !has_alt
                 && !has_cmd_or_ctrl
                 && self.active_file.as_ref().is_some_and(|af| af.svg_toggleable)
@@ -2025,15 +2751,27 @@ impl WorkspaceView {
                             self.view_menu_open,
                             &t,
                         )
-                        .mr(px(4.0))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
+                                this.help_open = false;
                                 this.view_menu_open = !this.view_menu_open;
                                 cx.notify();
                             }),
                         ),
+                    )
+                    .child(
+                        ghost_button("btn-help", "?", self.help_open, &t)
+                            .mr(px(4.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_help(cx);
+                                }),
+                            ),
                     )
                     .when_some(render_csd_window_controls(&t, window), |el, ctrls| {
                         el.child(ctrls)
@@ -2210,9 +2948,13 @@ impl WorkspaceView {
                             .gap(px(4.0))
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_between()
                                     .text_xs()
                                     .text_color(t.text_dim)
-                                    .child("Syntax Colors"),
+                                    .child("Syntax Colors")
+                                    .child("s"),
                             )
                             .child(
                                 div()
@@ -2345,12 +3087,15 @@ impl WorkspaceView {
                                 ),
                         )
                     })
-                    // Reload action
+                    // Reload & keyboard shortcuts help
                     .child(
                         div()
                             .pt(px(6.0))
                             .border_t_1()
                             .border_color(t.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
                             .child(
                                 menu_action_row("vm-reload", "Reload Diff", "F5", &t)
                                     .on_mouse_down(
@@ -2358,6 +3103,15 @@ impl WorkspaceView {
                                         cx.listener(|this, _, _, cx| {
                                             this.view_menu_open = false;
                                             this.reload_snapshot(true, cx);
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                menu_action_row("vm-help", "Keyboard Shortcuts", "?", &t)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_help(cx);
                                         }),
                                     ),
                             ),
@@ -3374,8 +4128,8 @@ impl WorkspaceView {
             if td.warnings.left_non_utf8 || td.warnings.right_non_utf8 {
                 warnings.push("Non-UTF-8 bytes decoded lossily");
             }
-            if td.warnings.intraline_skipped_large_hunk {
-                warnings.push("Intraline diff skipped on large hunk/line");
+            if td.warnings.intraline_skipped_long_line || af.lazy_intraline_skipped_long_line.get() {
+                warnings.push("Intraline diff skipped on minified line (> 4 KiB changed)");
             }
             if af.highlighted.skipped_large_file {
                 warnings.push("Syntax highlighting skipped (> 2 MiB)");
@@ -4447,7 +5201,9 @@ impl WorkspaceView {
                             let track_w = (vp_w - track_x0 - 80.0).max(100.0);
                             let rel =
                                 ((f32::from(event.position.x) - track_x0) / track_w).clamp(0.0, 1.0);
+                            this.stop_smooth_scroll();
                             this.horizontal_offset_chars = (rel * max_offset as f32).round() as usize;
+                            this.horizontal_scroll_pos = this.horizontal_offset_chars as f32;
                             cx.notify();
                         }),
                     )
@@ -4501,7 +5257,9 @@ impl WorkspaceView {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
+                                this.stop_smooth_scroll();
                                 this.horizontal_offset_chars = 0;
+                                this.horizontal_scroll_pos = 0.0;
                                 cx.notify();
                             }),
                         )
@@ -4702,8 +5460,42 @@ impl WorkspaceView {
             _ => t.panel_bg,
         };
 
+        // Resolve lazy intraline spans on demand for deferred modified rows (cached per row).
+        let cached_pair = if row.intraline_pending
+            && let (Some(l), Some(r)) = (row.left.as_ref(), row.right.as_ref())
+        {
+            let mut cache = af.intraline_cache.borrow_mut();
+            let entry = cache.entry(row.index).or_insert_with(|| {
+                match compute_intraline_spans_bounded(
+                    &l.text,
+                    &r.text,
+                    self.diff_options.max_intraline_line_bytes,
+                ) {
+                    Some(spans) => spans,
+                    None => {
+                        af.lazy_intraline_skipped_long_line.set(true);
+                        (Vec::new(), Vec::new())
+                    }
+                }
+            });
+            Some(entry.clone())
+        } else {
+            None
+        };
+        let left_intra = cached_pair
+            .as_ref()
+            .map(|(l, _)| l.as_slice())
+            .or_else(|| row.left.as_ref().map(|l| l.intraline.as_slice()))
+            .unwrap_or(&[]);
+        let right_intra = cached_pair
+            .as_ref()
+            .map(|(_, r)| r.as_slice())
+            .or_else(|| row.right.as_ref().map(|r| r.intraline.as_slice()))
+            .unwrap_or(&[]);
+
         let left_cell = render_side_cell(
             row.left.as_ref(),
+            left_intra,
             Side::Left,
             row.index,
             row.kind,
@@ -4717,6 +5509,7 @@ impl WorkspaceView {
         );
         let right_cell = render_side_cell(
             row.right.as_ref(),
+            right_intra,
             Side::Right,
             row.index,
             row.kind,
@@ -4824,6 +5617,7 @@ impl WorkspaceView {
                             af.active_hunk_index = Some(h_idx);
                         }
                         if let Some(disp) = af.fold.aligned_to_display(target_row) {
+                            this.stop_smooth_scroll();
                             this.diff_scroll
                                 .scroll_to_item(disp.0, ScrollStrategy::Center);
                         }
@@ -6074,6 +6868,220 @@ impl WorkspaceView {
                     ),
             )
     }
+
+    fn current_help_context(&self) -> HelpContext {
+        let is_image = self.is_viewing_image();
+        let is_svg = self.active_file.as_ref().is_some_and(|af| af.svg_toggleable);
+        let is_range = matches!(self.target, Some(ComparisonTarget::GitRange { .. }));
+        let is_single_file = self
+            .target
+            .as_ref()
+            .is_some_and(|tgt| tgt.is_single_file());
+        HelpContext {
+            is_image,
+            is_svg,
+            is_range,
+            is_single_file,
+        }
+    }
+
+    fn render_help_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let help_ctx = self.current_help_context();
+        let context_label = help_ctx.mode_label();
+        let (left_sections, right_sections) = build_shortcut_sections(help_ctx);
+
+        let render_section = |section: ShortcutSection, t: &UiTheme| {
+            let accent = t.accent;
+            let accent_bg = t.accent_bg;
+            let border = t.border;
+            let text_dim = t.text_dim;
+            let text_muted = t.text_muted;
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .pb(px(4.0))
+                        .border_b_1()
+                        .border_color(border)
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if section.highlighted { accent } else { text_dim })
+                                .child(section.title),
+                        )
+                        .when(section.highlighted, |el| {
+                            el.child(
+                                div()
+                                    .px(px(5.0))
+                                    .rounded(px(3.0))
+                                    .bg(accent_bg)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(accent)
+                                    .child("Active"),
+                            )
+                        }),
+                )
+                .children(section.items.into_iter().map(move |item| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .py(px(1.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(text_muted)
+                                .child(item.description),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(item.keys.into_iter().map(|k| kbd_badge(k, t))),
+                        )
+                }))
+        };
+
+        div()
+            .id("help-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::rgba(0x00000088))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.help_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("help-modal-card")
+                    .w(px(700.0))
+                    .max_h(px(620.0))
+                    .p(px(16.0))
+                    .rounded(px(8.0))
+                    .bg(t.elevated_bg)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Header row
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(t.text)
+                                            .child("Keyboard Shortcuts"),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.0))
+                                            .py(px(1.0))
+                                            .rounded(px(4.0))
+                                            .bg(t.accent_bg)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.accent)
+                                            .child(context_label),
+                                    ),
+                            )
+                            .child(
+                                ghost_button("help-close", "Esc / ?", false, &t).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.help_open = false;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                    // Two-column contextual shortcut grid
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_start()
+                            .gap(px(20.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(14.0))
+                                    .children(
+                                        left_sections
+                                            .into_iter()
+                                            .map(|sec| render_section(sec, &t)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(14.0))
+                                    .children(
+                                        right_sections
+                                            .into_iter()
+                                            .map(|sec| render_section(sec, &t)),
+                                    ),
+                            ),
+                    )
+                    // Footer hint
+                    .child(
+                        div()
+                            .pt(px(8.0))
+                            .border_t_1()
+                            .border_color(t.border)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(t.text_dim)
+                            .child("Single-letter keys pause automatically while typing or inside modals.")
+                            .child("Press ? or Esc to close"),
+                    ),
+            )
+    }
 }
 
 impl Render for WorkspaceView {
@@ -6083,9 +7091,13 @@ impl Render for WorkspaceView {
             .target
             .as_ref()
             .is_some_and(|tgt| tgt.is_single_file());
+        let nav_mode = self.active_input == ActiveInput::None
+            && !self.picker_open
+            && !self.help_open
+            && !self.view_menu_open;
 
         let inner = div()
-            .key_context("Workspace")
+            .key_context(if nav_mode { "Workspace Nav" } else { "Workspace" })
             .track_focus(&self.focus_handle)
             .size_full()
             .relative()
@@ -6094,6 +7106,7 @@ impl Render for WorkspaceView {
             .bg(t.window_bg)
             .text_color(t.text)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_key_up(cx.listener(Self::handle_key_up))
             .on_action(cx.listener(|this, _: &NextHunk, _, cx| this.jump_hunk(1, cx)))
             .on_action(cx.listener(|this, _: &PrevHunk, _, cx| this.jump_hunk(-1, cx)))
             .on_action(cx.listener(|this, _: &FirstHunk, _, cx| this.jump_hunk_edge(true, cx)))
@@ -6109,12 +7122,11 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ToggleReviewed, _, cx| {
                 this.toggle_active_file_reviewed(cx)
             }))
-            .on_action(cx.listener(|this, _: &OpenSearch, _, cx| {
-                this.view_menu_open = false;
-                this.search_open = true;
-                this.active_input = ActiveInput::SearchQuery;
-                cx.notify();
+            .on_action(cx.listener(|this, _: &ToggleHideReviewed, _, cx| {
+                this.toggle_hide_reviewed(cx)
             }))
+            .on_action(cx.listener(|this, _: &ToggleFileTree, _, cx| this.toggle_file_tree(cx)))
+            .on_action(cx.listener(|this, _: &OpenSearch, _, cx| this.open_search(cx)))
             .on_action(cx.listener(|this, _: &NextSearchMatch, _, cx| this.step_search(true, cx)))
             .on_action(cx.listener(|this, _: &PrevSearchMatch, _, cx| this.step_search(false, cx)))
             .on_action(cx.listener(|this, _: &OpenTargetPicker, _, cx| {
@@ -6122,15 +7134,23 @@ impl Render for WorkspaceView {
             }))
             .on_action(cx.listener(|this, _: &FocusFileFilter, _, cx| {
                 this.view_menu_open = false;
+                this.help_open = false;
+                this.picker_open = false;
                 this.active_input = ActiveInput::FileFilter;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &Reload, _, cx| this.reload_snapshot(true, cx)))
             .on_action(cx.listener(|this, _: &ToggleFold, _, cx| this.toggle_fold(cx)))
             .on_action(cx.listener(|this, _: &CycleWhitespace, _, cx| this.cycle_whitespace(cx)))
+            .on_action(cx.listener(|this, _: &CycleSyntaxIntensity, _, cx| {
+                this.cycle_syntax_intensity(cx)
+            }))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| this.toggle_theme(cx)))
+            .on_action(cx.listener(|this, _: &ToggleHelp, _, cx| this.toggle_help(cx)))
             .on_action(cx.listener(|this, _: &CloseOverlay, _, cx| {
-                if this.view_menu_open {
+                if this.help_open {
+                    this.help_open = false;
+                } else if this.view_menu_open {
                     this.view_menu_open = false;
                 } else if this.picker_open {
                     this.picker_open = false;
@@ -6188,7 +7208,8 @@ impl Render for WorkspaceView {
             })
             .when(self.picker_open, |el| {
                 el.child(self.render_target_picker_modal(cx))
-            });
+            })
+            .when(self.help_open, |el| el.child(self.render_help_modal(cx)));
 
         apply_csd_outer_frame(inner, t, window)
     }
@@ -6197,6 +7218,7 @@ impl Render for WorkspaceView {
 #[allow(clippy::too_many_arguments)]
 fn render_side_cell(
     side_line: Option<&SideLine>,
+    intraline_spans: &[ByteSpan],
     side: Side,
     aligned_row: AlignedRowIndex,
     row_kind: AlignedRowKind,
@@ -6242,7 +7264,7 @@ fn render_side_cell(
                 div().flex_1().into_any_element()
             } else {
                 let runs =
-                    merge_styled_runs(&line.text, syntax_spans, &line.intraline, &search_spans);
+                    merge_styled_runs(&line.text, syntax_spans, intraline_spans, &search_spans);
                 let highlights: Vec<(Range<usize>, HighlightStyle)> = runs
                     .into_iter()
                     .filter_map(|run| {
@@ -6601,6 +7623,256 @@ fn picker_input_box(
         } else {
             value.to_string()
         })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HelpContext {
+    is_image: bool,
+    is_svg: bool,
+    is_range: bool,
+    is_single_file: bool,
+}
+
+impl HelpContext {
+    fn mode_label(self) -> &'static str {
+        if self.is_image && self.is_svg {
+            "SVG Image View"
+        } else if self.is_image {
+            "Image Diff View"
+        } else if self.is_range {
+            "Commit Range Review"
+        } else if self.is_single_file {
+            "Single-File Diff"
+        } else {
+            "Multi-File Review"
+        }
+    }
+}
+
+struct ShortcutItem {
+    keys: Vec<&'static str>,
+    description: &'static str,
+}
+
+struct ShortcutSection {
+    title: &'static str,
+    highlighted: bool,
+    items: Vec<ShortcutItem>,
+}
+
+fn kbd_badge(key: &str, t: &UiTheme) -> impl IntoElement {
+    div()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(3.0))
+        .bg(t.panel_bg)
+        .border_1()
+        .border_color(t.border_strong)
+        .font_family(MONO_FONT_FAMILY)
+        .text_xs()
+        .text_color(t.text)
+        .child(key.to_string())
+}
+
+/// Builds the contextual two-column shortcut catalog displayed by the `?` help modal.
+fn build_shortcut_sections(ctx: HelpContext) -> (Vec<ShortcutSection>, Vec<ShortcutSection>) {
+    let mod_find = if cfg!(target_os = "macos") { "⌘F" } else { "Ctrl+F" };
+    let mod_picker = if cfg!(target_os = "macos") { "⌘P" } else { "Ctrl+P" };
+    let mod_filter = if cfg!(target_os = "macos") { "⌘L" } else { "Ctrl+L" };
+    let mod_prev_commit = if cfg!(target_os = "macos") { "⌘←" } else { "Ctrl+←" };
+    let mod_next_commit = if cfg!(target_os = "macos") { "⌘→" } else { "Ctrl+→" };
+    let mod_reload = if cfg!(target_os = "macos") { "⌘R" } else { "Ctrl+R" };
+    let mod_quit = if cfg!(target_os = "macos") { "⌘Q" } else { "Ctrl+Q" };
+    let mod_scroll = if cfg!(target_os = "macos") {
+        "⌘+Scroll"
+    } else {
+        "Ctrl+Scroll"
+    };
+
+    let diff_nav = ShortcutSection {
+        title: "DIFF NAVIGATION",
+        highlighted: false,
+        items: vec![
+            ShortcutItem {
+                keys: vec!["Alt+↓"],
+                description: "Next diff hunk",
+            },
+            ShortcutItem {
+                keys: vec!["Alt+↑"],
+                description: "Previous diff hunk",
+            },
+            ShortcutItem {
+                keys: vec!["Home", "g"],
+                description: "First hunk",
+            },
+            ShortcutItem {
+                keys: vec!["End", "G"],
+                description: "Last hunk",
+            },
+            ShortcutItem {
+                keys: vec!["↓", "↑"],
+                description: "Scroll diff down / up",
+            },
+            ShortcutItem {
+                keys: vec!["←", "→"],
+                description: "Scroll diff left / right",
+            },
+            ShortcutItem {
+                keys: vec!["PgDn", "PgUp"],
+                description: "Scroll half-page down / up",
+            },
+            ShortcutItem {
+                keys: vec!["/", mod_find],
+                description: "Search within active diff",
+            },
+            ShortcutItem {
+                keys: vec!["F3", "Shift+F3"],
+                description: "Next / previous search match",
+            },
+        ],
+    };
+
+    let image_section = ShortcutSection {
+        title: if ctx.is_svg {
+            "IMAGE & SVG VIEW"
+        } else {
+            "IMAGE VIEW"
+        },
+        highlighted: ctx.is_image || ctx.is_svg,
+        items: {
+            let mut items = vec![
+                ShortcutItem {
+                    keys: vec!["+", "-", mod_scroll],
+                    description: "Zoom both panes in / out",
+                },
+                ShortcutItem {
+                    keys: vec!["0", "1"],
+                    description: "Proportional Fit / 1:1 (100%)",
+                },
+                ShortcutItem {
+                    keys: vec!["Arrows"],
+                    description: "Pan zoomed image",
+                },
+                ShortcutItem {
+                    keys: vec!["b"],
+                    description: "Cycle backdrop (Check / Dark / Light)",
+                },
+            ];
+            if ctx.is_svg {
+                items.push(ShortcutItem {
+                    keys: vec!["v"],
+                    description: "Toggle SVG Image / XML Source view",
+                });
+            }
+            items
+        },
+    };
+
+    let commit_range_section = ShortcutSection {
+        title: "COMMIT RANGE",
+        highlighted: ctx.is_range,
+        items: vec![
+            ShortcutItem {
+                keys: vec![">", mod_next_commit],
+                description: "Next commit in range",
+            },
+            ShortcutItem {
+                keys: vec!["<", mod_prev_commit],
+                description: "Previous commit in range",
+            },
+        ],
+    };
+
+    let files_review = ShortcutSection {
+        title: "FILES & REVIEW",
+        highlighted: false,
+        items: vec![
+            ShortcutItem {
+                keys: vec!["Alt+→"],
+                description: "Next changed file",
+            },
+            ShortcutItem {
+                keys: vec!["Alt+←"],
+                description: "Previous changed file",
+            },
+            ShortcutItem {
+                keys: vec!["r"],
+                description: "Mark reviewed & advance",
+            },
+            ShortcutItem {
+                keys: vec!["R"],
+                description: "Hide / show reviewed files",
+            },
+            ShortcutItem {
+                keys: vec!["x"],
+                description: "Toggle Tree / Flat file list",
+            },
+            ShortcutItem {
+                keys: vec!["f", mod_filter],
+                description: "Focus file path filter",
+            },
+        ],
+    };
+
+    let view_general = ShortcutSection {
+        title: "VIEW & GENERAL",
+        highlighted: false,
+        items: vec![
+            ShortcutItem {
+                keys: vec!["o", mod_picker],
+                description: "Switch comparison target",
+            },
+            ShortcutItem {
+                keys: vec!["z"],
+                description: "Toggle unchanged context folding",
+            },
+            ShortcutItem {
+                keys: vec!["w"],
+                description: "Cycle whitespace mode",
+            },
+            ShortcutItem {
+                keys: vec!["s"],
+                description: "Cycle syntax color intensity",
+            },
+            ShortcutItem {
+                keys: vec!["t"],
+                description: "Toggle Dark / Light theme",
+            },
+            ShortcutItem {
+                keys: vec!["F5", mod_reload],
+                description: "Reload comparison target",
+            },
+            ShortcutItem {
+                keys: vec!["?"],
+                description: "Show / hide keyboard shortcuts",
+            },
+            ShortcutItem {
+                keys: vec!["Esc", mod_quit],
+                description: "Close overlay / quit diffed",
+            },
+        ],
+    };
+
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+
+    if ctx.is_image || ctx.is_svg {
+        left.push(image_section);
+        left.push(diff_nav);
+    } else {
+        left.push(diff_nav);
+    }
+
+    if ctx.is_range {
+        left.push(commit_range_section);
+    }
+
+    if !ctx.is_single_file {
+        right.push(files_review);
+    }
+    right.push(view_general);
+
+    (left, right)
 }
 
 fn picker_tab_button(
@@ -7453,6 +8725,157 @@ mod tests {
             // In Flat mode, no directory headers exist so `root.rs` sits at row 3.
             view.file_tree_mode = false;
             assert_eq!(view.sidebar_row_index_for_file(&root_id), Some(3));
+        });
+    }
+
+    #[test]
+    fn contextual_help_sections_adapt_to_image_range_and_single_file_modes() {
+        // Multi-file commit range: shows Commit Range highlighted + Files & Review.
+        let (left, right) = build_shortcut_sections(HelpContext {
+            is_image: false,
+            is_svg: false,
+            is_range: true,
+            is_single_file: false,
+        });
+        assert!(left.iter().any(|s| s.title == "COMMIT RANGE" && s.highlighted));
+        assert!(right.iter().any(|s| s.title == "FILES & REVIEW"));
+        assert!(!left.iter().any(|s| s.title.contains("IMAGE")));
+
+        // SVG image view in single-file mode: promotes SVG section to top-left and hides Files & Review.
+        let (left, right) = build_shortcut_sections(HelpContext {
+            is_image: true,
+            is_svg: true,
+            is_range: false,
+            is_single_file: true,
+        });
+        assert_eq!(left[0].title, "IMAGE & SVG VIEW");
+        assert!(left[0].highlighted);
+        assert!(left[0].items.iter().any(|i| i.keys.contains(&"v")));
+        assert!(!right.iter().any(|s| s.title == "FILES & REVIEW"));
+    }
+
+    #[test]
+    fn smooth_scroll_tap_hold_cruise_and_line_boundary_stop() {
+        let max_pos = 2_200.0; // 100 lines
+        let mut s = SmoothScrollState::default();
+
+        // 1. Single quick tap (released after 48 ms): glides cleanly 3 lines (66 px) onto a line boundary.
+        let mut pos = 0.0;
+        s.press_hold_key(ScrollDirection::Down, pos, max_pos, VERTICAL_SCROLL_CFG, true);
+        for _ in 0..3 {
+            pos = s.step(0.016, pos, max_pos, VERTICAL_SCROLL_CFG);
+        }
+        assert!(pos > 0.0 && pos < 66.0);
+        s.release_hold_key(ScrollDirection::Down, pos, max_pos, VERTICAL_SCROLL_CFG, true);
+        for _ in 0..20 {
+            pos = s.step(0.016, pos, max_pos, VERTICAL_SCROLL_CFG);
+        }
+        assert!((pos - 66.0).abs() < 0.01, "expected 66.0, got {pos}");
+        assert!(!s.is_animating());
+
+        // 2. Rapid double-tap accumulates cleanly to +6 lines (132 px).
+        s.press_hold_key(ScrollDirection::Down, pos, max_pos, VERTICAL_SCROLL_CFG, true);
+        pos = s.step(0.016, pos, max_pos, VERTICAL_SCROLL_CFG);
+        s.release_hold_key(ScrollDirection::Down, pos, max_pos, VERTICAL_SCROLL_CFG, true);
+        s.press_hold_key(ScrollDirection::Down, pos, max_pos, VERTICAL_SCROLL_CFG, true);
+        s.release_hold_key(ScrollDirection::Down, pos, max_pos, VERTICAL_SCROLL_CFG, true);
+        for _ in 0..25 {
+            pos = s.step(0.016, pos, max_pos, VERTICAL_SCROLL_CFG);
+        }
+        assert!((pos - 198.0).abs() < 0.01, "expected 198.0, got {pos}");
+
+        // 3. Continuous hold transitions into steady Cruise and brakes cleanly onto an exact 22 px line boundary.
+        s.press_hold_key(ScrollDirection::Down, pos, max_pos, VERTICAL_SCROLL_CFG, true);
+        for _ in 0..45 {
+            pos = s.step(0.016, pos, max_pos, VERTICAL_SCROLL_CFG);
+        }
+        assert!(matches!(s.phase, SmoothScrollPhase::Cruise { dir: ScrollDirection::Down, .. }));
+        let before_release = pos;
+        s.release_hold_key(ScrollDirection::Down, pos, max_pos, VERTICAL_SCROLL_CFG, true);
+        for _ in 0..25 {
+            pos = s.step(0.016, pos, max_pos, VERTICAL_SCROLL_CFG);
+        }
+        assert!(!s.is_animating());
+        assert!(pos > before_release);
+        assert!(
+            (pos % DIFF_ROW_HEIGHT).abs() < 0.01,
+            "release stop must land on an exact line boundary, got {pos}"
+        );
+
+        // 4. Scrolling up from top clamps cleanly at 0.0.
+        pos = 10.0;
+        s.press_hold_key(ScrollDirection::Up, pos, max_pos, VERTICAL_SCROLL_CFG, true);
+        s.release_hold_key(ScrollDirection::Up, pos, max_pos, VERTICAL_SCROLL_CFG, true);
+        for _ in 0..20 {
+            pos = s.step(0.016, pos, max_pos, VERTICAL_SCROLL_CFG);
+        }
+        assert!((pos - 0.0).abs() < 0.01);
+        assert!(!s.is_animating());
+
+        // 5. Horizontal h/l smooth scroll glides 8 columns on tap and snaps onto integer columns on release.
+        let mut hs = SmoothScrollState::default();
+        let mut hpos = 0.0;
+        let max_h = 200.0;
+        hs.press_hold_key(ScrollDirection::Down, hpos, max_h, HORIZONTAL_SCROLL_CFG, true);
+        hs.release_hold_key(ScrollDirection::Down, hpos, max_h, HORIZONTAL_SCROLL_CFG, true);
+        for _ in 0..20 {
+            hpos = hs.step(0.016, hpos, max_h, HORIZONTAL_SCROLL_CFG);
+        }
+        assert!((hpos - 8.0).abs() < 0.01, "expected 8.0 cols, got {hpos}");
+        hs.press_hold_key(ScrollDirection::Down, hpos, max_h, HORIZONTAL_SCROLL_CFG, true);
+        for _ in 0..30 {
+            hpos = hs.step(0.016, hpos, max_h, HORIZONTAL_SCROLL_CFG);
+        }
+        hs.release_hold_key(ScrollDirection::Down, hpos, max_h, HORIZONTAL_SCROLL_CFG, true);
+        for _ in 0..20 {
+            hpos = hs.step(0.016, hpos, max_h, HORIZONTAL_SCROLL_CFG);
+        }
+        assert!(!hs.is_animating());
+        assert!(
+            (hpos - hpos.round()).abs() < 0.01,
+            "horizontal stop must land on integer char column, got {hpos}"
+        );
+    }
+
+    #[gpui::test]
+    fn headless_gpui_press_smooth_scroll_schedules_next_frame_without_panicking(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+        let left: Vec<String> = (0..120).map(|i| format!("line {i}")).collect();
+        let mut right = left.clone();
+        right[50] = "EDITED LINE 50".to_string();
+        fs::write(dir_a.path().join("big.rs"), left.join("\n")).unwrap();
+        fs::write(dir_b.path().join("big.rs"), right.join("\n")).unwrap();
+
+        let config = LaunchConfig {
+            initial_target: None,
+            startup_error: None,
+            diff_options: DiffOptions::default(),
+            fold_enabled: false,
+            theme: ThemeKind::Dark,
+        };
+        cx.update(|cx| {
+            crate::assets::register_bundled_fonts(cx);
+            register_keybindings(cx);
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(config, window, cx));
+        view.update_in(cx, |view, window, cx| {
+            view.load_target_blocking_for_test(
+                ComparisonTarget::DirPair {
+                    left: dir_a.path().to_path_buf(),
+                    right: dir_b.path().to_path_buf(),
+                    show_identical: false,
+                },
+                cx,
+            );
+            // Calling from an event-style context (outside render/prepaint/paint) must not panic.
+            view.press_smooth_scroll(ScrollDirection::Down, window, cx);
+            assert!(view.smooth_scroll.frame_scheduled);
+            view.release_smooth_scroll(ScrollDirection::Down, window, cx);
+            view.stop_smooth_scroll();
         });
     }
 }

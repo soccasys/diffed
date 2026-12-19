@@ -97,26 +97,33 @@ git difftool --extcmd="diffed"
 
 | Shortcut | Action |
 | :--- | :--- |
-| `Alt+Down` / `n` | Jump to next hunk |
-| `Alt+Up` / `p` | Jump to previous hunk |
-| `Home` / `End` | Jump to first / last hunk |
-| `]` / `Alt+Right` | Next changed file |
-| `[` / `Alt+Left` | Previous changed file |
-| `Ctrl/Cmd+Right` / `Ctrl/Cmd+Left` | Next / previous commit in range step-through mode |
+| `Alt+Down` / `Alt+Up` | Jump to next / previous hunk |
+| `Home` / `g` | Jump to first hunk |
+| `End` / `G` | Jump to last hunk |
+| `↓` / `↑` | Smooth-scroll diff pane down / up (hold to cruise; or pan zoomed image vertically) |
+| `←` / `→` | Smooth-scroll diff pane left / right (hold to cruise; or pan zoomed image horizontally) |
+| `PageDown` / `PageUp` | Smooth-scroll diff pane half-page down / up |
+| `Shift+Scroll` / `Shift+Left` / `Shift+Right` | Pan both text diff panes horizontally |
+| `Alt+Right` / `Alt+Left` | Next / previous changed file |
+| `>` / `Ctrl/Cmd+Right` | Next commit in range step-through mode |
+| `<` / `Ctrl/Cmd+Left` | Previous commit in range step-through mode |
 | `r` | Mark active file reviewed & auto-advance to next unreviewed file (or unmark) |
-| `Ctrl/Cmd+F` | Open in-diff search (`Enter` / `F3` next, `Shift+Enter` / `Shift+F3` prev) |
-| `Ctrl/Cmd+P` | Open tabbed target picker (`Commits`, `Tags & Branches`, `Files & Folders` + pinned Pending strip) |
-| `Ctrl/Cmd+L` | Focus file path filter |
+| `R` | Toggle hide already-reviewed files (`Hide ✓`) |
+| `x` | Toggle `Tree` / `Flat` file list |
+| `f` / `Ctrl/Cmd+L` | Focus file path filter |
+| `/` / `Ctrl/Cmd+F` | Open in-diff search (`Enter` / `F3` next, `Shift+Enter` / `Shift+F3` prev) |
+| `o` / `Ctrl/Cmd+P` | Open tabbed target picker (`Commits`, `Tags & Branches`, `Files & Folders` + pinned Pending strip) |
 | `F5` / `Ctrl/Cmd+R` | Reload active comparison target |
 | `z` | Toggle context folding (also in `View ▾`) |
 | `w` | Cycle whitespace mode (also in `View ▾`) |
+| `s` | Cycle syntax color intensity (`Muted` / `Full` / `Off`, also in `View ▾`) |
 | `t` | Toggle Dark / Light theme (also in `View ▾`) |
-| `Shift+Scroll` / `Shift+Left` / `Shift+Right` | Pan both text diff panes horizontally |
 | `+` / `-` / `Ctrl/Cmd+Scroll` | Zoom both image diff panes in / out |
 | `0` / `1` / Double-click | Reset image zoom to proportional `Fit` / `1:1` (100%) / toggle Fit↔100% |
 | Drag / Scroll (on zoomed image) | Pan both image diff panes in sync |
 | `b` | Cycle image transparency backdrop (`Check` / `Dark` / `Light`) |
 | `v` | Toggle `.svg` files between visual `Image` view and XML `Source` diff |
+| `?` | Toggle contextual keyboard shortcuts help modal |
 | `Esc` | Close active overlay or exit text input |
 | `Ctrl/Cmd+Q` | Quit `diffed` |
 

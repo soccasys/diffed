@@ -60,6 +60,10 @@ pub struct AlignedRow {
     pub kind: AlignedRowKind,
     pub left: Option<SideLine>,
     pub right: Option<SideLine>,
+    /// When `true`, this modified row's intraline spans were deferred past the eager
+    /// upfront budget so large refactors open immediately and compute intraline lazily
+    /// per visible viewport row.
+    pub intraline_pending: bool,
 }
 
 /// Contiguous changed region inside `TextDiff.rows`.
@@ -98,7 +102,9 @@ pub struct BinaryDiffSummary {
 pub struct DiffWarnings {
     pub left_non_utf8: bool,
     pub right_non_utf8: bool,
-    pub intraline_skipped_large_hunk: bool,
+    /// Set when a modified line's differing region (after trimming identical prefix/suffix)
+    /// exceeded `max_intraline_line_bytes` (e.g. a minified single-line bundle).
+    pub intraline_skipped_long_line: bool,
     pub syntax_skipped_large_file: bool,
     pub syntax_skipped_long_lines: bool,
 }
@@ -346,6 +352,7 @@ pub fn compute_text_diff_from_lines(
 
     let mut left_cursor = 0usize;
     let mut right_cursor = 0usize;
+    let mut upfront_intraline_pairs = 0usize;
 
     for hunk in diff.hunks() {
         let before_start = hunk.before.start as usize;
@@ -375,6 +382,7 @@ pub fn compute_text_diff_from_lines(
                     eol: r.eol,
                     intraline: Vec::new(),
                 }),
+                intraline_pending: false,
             });
         }
 
@@ -390,29 +398,34 @@ pub fn compute_text_diff_from_lines(
             _ => AlignedRowKind::Modified,
         };
 
-        let paired = n_left.min(n_right);
         let max_len = n_left.max(n_right);
-        let allow_intraline = paired > 0 && max_len <= options.max_intraline_hunk_lines;
-        if paired > 0 && !allow_intraline {
-            warnings.intraline_skipped_large_hunk = true;
-        }
 
         for offset in 0..max_len {
             let l_opt = (offset < n_left).then(|| &left_lines[before_start + offset]);
             let r_opt = (offset < n_right).then(|| &right_lines[after_start + offset]);
 
-            let (left_intra, right_intra) = match (l_opt, r_opt) {
-                (Some(l), Some(r)) if allow_intraline => {
-                    if l.text.len() <= options.max_intraline_line_bytes
-                        && r.text.len() <= options.max_intraline_line_bytes
-                    {
-                        compute_intraline_spans(&l.text, &r.text)
+            let (left_intra, right_intra, intraline_pending) = match (l_opt, r_opt) {
+                (Some(l), Some(r)) => {
+                    if upfront_intraline_pairs < options.max_intraline_hunk_lines {
+                        upfront_intraline_pairs += 1;
+                        match compute_intraline_spans_bounded(
+                            &l.text,
+                            &r.text,
+                            options.max_intraline_line_bytes,
+                        ) {
+                            Some((li, ri)) => (li, ri, false),
+                            None => {
+                                warnings.intraline_skipped_long_line = true;
+                                (Vec::new(), Vec::new(), false)
+                            }
+                        }
                     } else {
-                        warnings.intraline_skipped_large_hunk = true;
-                        (Vec::new(), Vec::new())
+                        // Defer past the eager upfront budget so huge refactors open instantly
+                        // while still computing full intraline lazily per visible viewport row.
+                        (Vec::new(), Vec::new(), true)
                     }
                 }
-                _ => (Vec::new(), Vec::new()),
+                _ => (Vec::new(), Vec::new(), false),
             };
 
             let row_kind = match (l_opt, r_opt) {
@@ -437,6 +450,7 @@ pub fn compute_text_diff_from_lines(
                     eol: r.eol,
                     intraline: right_intra,
                 }),
+                intraline_pending,
             });
         }
 
@@ -472,6 +486,7 @@ pub fn compute_text_diff_from_lines(
                 eol: r.eol,
                 intraline: Vec::new(),
             }),
+            intraline_pending: false,
         });
     }
 
@@ -544,20 +559,50 @@ fn tokenize_intraline(line: &str) -> Vec<(&str, Range<usize>)> {
 
 /// Computes sorted, coalesced, UTF-8-boundary-safe intraline change spans for a modified line pair (`FR-8`).
 pub fn compute_intraline_spans(left: &str, right: &str) -> (Vec<ByteSpan>, Vec<ByteSpan>) {
+    compute_intraline_spans_bounded(left, right, usize::MAX).unwrap_or_default()
+}
+
+/// Computes intraline change spans after trimming identical word-aligned leading/trailing context.
+///
+/// Trimming common prefix/suffix in $O(N)$ means localized edits inside very long lines (e.g. a
+/// 10 KiB JSON or SVG line with a small tweak) still receive exact intraline highlights. Returns
+/// `None` only when the *differing middle* itself exceeds `max_changed_bytes` (e.g. a wholesale
+/// minified bundle rewrite where token-diffing thousands of tokens would add noise and latency).
+pub fn compute_intraline_spans_bounded(
+    left: &str,
+    right: &str,
+    max_changed_bytes: usize,
+) -> Option<(Vec<ByteSpan>, Vec<ByteSpan>)> {
     if left == right {
-        return (Vec::new(), Vec::new());
+        return Some((Vec::new(), Vec::new()));
     }
-    #[allow(clippy::single_range_in_vec_init)]
     if left.is_empty() {
-        return (Vec::new(), vec![0..right.len()]);
+        return if right.len() <= max_changed_bytes {
+            #[allow(clippy::single_range_in_vec_init)]
+            Some((Vec::new(), vec![0..right.len()]))
+        } else {
+            None
+        };
     }
-    #[allow(clippy::single_range_in_vec_init)]
     if right.is_empty() {
-        return (vec![0..left.len()], Vec::new());
+        return if left.len() <= max_changed_bytes {
+            #[allow(clippy::single_range_in_vec_init)]
+            Some((vec![0..left.len()], Vec::new()))
+        } else {
+            None
+        };
     }
 
-    let left_tokens = tokenize_intraline(left);
-    let right_tokens = tokenize_intraline(right);
+    let (prefix, left_end, right_end) = trim_common_prefix_suffix_word_aligned(left, right);
+    let left_mid = &left[prefix..left_end];
+    let right_mid = &right[prefix..right_end];
+
+    if left_mid.len() > max_changed_bytes || right_mid.len() > max_changed_bytes {
+        return None;
+    }
+
+    let left_tokens = tokenize_intraline(left_mid);
+    let right_tokens = tokenize_intraline(right_mid);
 
     let left_slices: Vec<&str> = left_tokens.iter().map(|(s, _)| *s).collect();
     let right_slices: Vec<&str> = right_tokens.iter().map(|(s, _)| *s).collect();
@@ -573,13 +618,13 @@ pub fn compute_intraline_spans(left: &str, right: &str) -> (Vec<ByteSpan>, Vec<B
 
     for hunk in diff.hunks() {
         if !hunk.before.is_empty() {
-            let start = left_tokens[hunk.before.start as usize].1.start;
-            let end = left_tokens[(hunk.before.end as usize) - 1].1.end;
+            let start = prefix + left_tokens[hunk.before.start as usize].1.start;
+            let end = prefix + left_tokens[(hunk.before.end as usize) - 1].1.end;
             push_coalesced(&mut left_spans, start..end);
         }
         if !hunk.after.is_empty() {
-            let start = right_tokens[hunk.after.start as usize].1.start;
-            let end = right_tokens[(hunk.after.end as usize) - 1].1.end;
+            let start = prefix + right_tokens[hunk.after.start as usize].1.start;
+            let end = prefix + right_tokens[(hunk.after.end as usize) - 1].1.end;
             push_coalesced(&mut right_spans, start..end);
         }
     }
@@ -591,10 +636,74 @@ pub fn compute_intraline_spans(left: &str, right: &str) -> (Vec<ByteSpan>, Vec<B
     // non-whitespace bytes changed on both sides across multiple fragmented spans),
     // suppress noisy intraline confetti and let the uniform row tint speak cleanly.
     if is_unrelated_rewrite(left, &left_spans) && is_unrelated_rewrite(right, &right_spans) {
-        return (Vec::new(), Vec::new());
+        return Some((Vec::new(), Vec::new()));
     }
 
-    (left_spans, right_spans)
+    Some((left_spans, right_spans))
+}
+
+#[inline]
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Finds `(prefix, left_end, right_end)` byte offsets on valid UTF-8 boundaries such that
+/// `left[..prefix] == right[..prefix]` and `left[left_end..] == right[right_end..]`,
+/// backing boundaries out of any partially matched identifier so whole-word token diffs remain intact.
+fn trim_common_prefix_suffix_word_aligned(left: &str, right: &str) -> (usize, usize, usize) {
+    let lb = left.as_bytes();
+    let rb = right.as_bytes();
+    let min_len = lb.len().min(rb.len());
+
+    // 1. Common byte prefix, then step back onto a valid UTF-8 char boundary.
+    let mut prefix = 0usize;
+    while prefix < min_len && lb[prefix] == rb[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!left.is_char_boundary(prefix) || !right.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+    // Never split an identifier/word in half at the prefix boundary.
+    while prefix > 0 {
+        let Some(prev_ch) = left[..prefix].chars().next_back() else {
+            break;
+        };
+        if is_word_char(prev_ch) {
+            prefix -= prev_ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    // 2. Common byte suffix strictly after `prefix`, snapped to UTF-8 and word boundaries.
+    let max_suffix = (lb.len() - prefix).min(rb.len() - prefix);
+    let mut suffix = 0usize;
+    while suffix < max_suffix && lb[lb.len() - 1 - suffix] == rb[rb.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let mut left_end = lb.len() - suffix;
+    let mut right_end = rb.len() - suffix;
+    while left_end < lb.len()
+        && right_end < rb.len()
+        && (!left.is_char_boundary(left_end) || !right.is_char_boundary(right_end))
+    {
+        left_end += 1;
+        right_end += 1;
+    }
+    while left_end < lb.len() && right_end < rb.len() {
+        let Some(next_ch) = left[left_end..].chars().next() else {
+            break;
+        };
+        if is_word_char(next_ch) {
+            let len = next_ch.len_utf8();
+            left_end += len;
+            right_end += len;
+        } else {
+            break;
+        }
+    }
+
+    (prefix, left_end, right_end)
 }
 
 /// Bridges trivial unchanged gaps (pure whitespace, or short <= 3-byte punctuation/space
@@ -765,6 +874,59 @@ mod tests {
         let (ul, ur) = compute_intraline_spans(unrelated_l, unrelated_r);
         assert!(ul.is_empty());
         assert!(ur.is_empty());
+    }
+
+    #[test]
+    fn intraline_trims_long_lines_and_defers_large_hunks_without_warning() {
+        // 1. A 10 KiB line with a small localized change in the middle still highlights accurately.
+        let pad = "x".repeat(5_000);
+        let long_left = format!("{pad} width=\"100\" {pad}");
+        let long_right = format!("{pad} width=\"200\" {pad}");
+        let (l_spans, r_spans) =
+            compute_intraline_spans_bounded(&long_left, &long_right, 4_096).unwrap();
+        assert_eq!(l_spans.len(), 1);
+        assert_eq!(r_spans.len(), 1);
+        assert_eq!(&long_left[l_spans[0].clone()], "100");
+        assert_eq!(&long_right[r_spans[0].clone()], "200");
+
+        // 2. A genuinely minified line whose differing region exceeds 4 KiB safely returns None.
+        let minified_l: String = (0..6_000).map(|i| if i % 2 == 0 { 'a' } else { 'b' }).collect();
+        let minified_r: String = (0..6_000).map(|i| if i % 2 == 0 { 'c' } else { 'd' }).collect();
+        assert!(compute_intraline_spans_bounded(&minified_l, &minified_r, 4_096).is_none());
+
+        // 3. A large hunk (300 paired modified lines) defers rows past the eager budget
+        // without raising a false-positive warning, and deferred rows compute cleanly on demand.
+        let left_block: String = (0..300)
+            .map(|i| format!("let value_{i} = old_fn({i});\n"))
+            .collect();
+        let right_block: String = (0..300)
+            .map(|i| format!("let value_{i} = new_fn({i});\n"))
+            .collect();
+        let FileDiffBody::Text(diff) = compute_file_diff(
+            Some(left_block.as_bytes()),
+            Some(right_block.as_bytes()),
+            &DiffOptions::default(),
+        ) else {
+            panic!("expected text diff");
+        };
+        assert!(!diff.warnings.intraline_skipped_long_line);
+        assert!(!diff.rows[0].intraline_pending);
+        assert!(!diff.rows[0].left.as_ref().unwrap().intraline.is_empty());
+        assert!(diff.rows[250].intraline_pending);
+        let (lazy_l, lazy_r) = compute_intraline_spans_bounded(
+            &diff.rows[250].left.as_ref().unwrap().text,
+            &diff.rows[250].right.as_ref().unwrap().text,
+            4_096,
+        )
+        .unwrap();
+        assert_eq!(
+            &diff.rows[250].left.as_ref().unwrap().text[lazy_l[0].clone()],
+            "old_fn"
+        );
+        assert_eq!(
+            &diff.rows[250].right.as_ref().unwrap().text[lazy_r[0].clone()],
+            "new_fn"
+        );
     }
 
     proptest! {

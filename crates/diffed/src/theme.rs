@@ -191,6 +191,16 @@ pub enum SyntaxIntensity {
     Off,
 }
 
+impl SyntaxIntensity {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Muted => Self::Full,
+            Self::Full => Self::Off,
+            Self::Off => Self::Muted,
+        }
+    }
+}
+
 /// Blends a `syntect` RGB foreground color toward the theme's base text color by `strength`
 /// (`0.0` = pure base text, `1.0` = raw `syntect` color).
 pub fn blend_syntax_color(c: RgbColor, base: Rgba, strength: f32) -> Hsla {
