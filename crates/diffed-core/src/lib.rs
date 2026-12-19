@@ -4,6 +4,7 @@
 //! alignment, highlighting, Git inspection, directory walking, and review-state
 //! logic runs deterministically in headless CI.
 
+pub mod context;
 pub mod diff;
 pub mod fold;
 pub mod highlight;
@@ -15,6 +16,7 @@ pub mod tree;
 pub mod types;
 pub mod watcher;
 
+pub use context::fold_context_header;
 pub use diff::{
     AlignedRow, AlignedRowKind, BinaryDiffSummary, DiffHunk, DiffWarnings, FileDiffBody,
     OverviewBand, SideLine, SourceLine, TextDiff, compute_file_diff, compute_file_diff_with_path,

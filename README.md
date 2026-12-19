@@ -6,7 +6,7 @@
 
 - **Unified Local Diffing:** Inspect Git pending changes (`All`, `Unstaged`, `Staged`, plus untracked files), single commits, contiguous commit ranges (`A..B` / `A...B`), Git tags & branches (via the tabbed `Ctrl/Cmd+P` picker with scrollable `Commits`, `Tags & Branches`, and `Files & Folders` tabs), or any two arbitrary files or directories on disk (including drop-in `git difftool` usage).
 - **Target Rail, Commits + Directory Tree Sidebar & Guided Review:** Switch comparison targets and pending scopes from the top-left of the sidebar (or diff header in single-file mode), view `All Changes (Combined)` alongside every commit in the range above a collapsible, compacted directory tree (with folder review rollups, deleted-subtree indicators, moved-directory & rename origin hints, and a `Tree`/`Flat` toggle), and click **`Mark Reviewed →`** (`r`) to auto-advance smoothly through unreviewed files.
-- **Row-Aligned Side-by-Side Diffs:** Instant non-blocking diff rendering with asynchronous cancellable `syntect` syntax highlighting, word/token intraline highlights, whisper-quiet collapsible context separators (`↑ +20`, `Expand all`, `↓ +20`), an interactive overview change bar, synced horizontal scrolling (`Shift+Scroll` / trackpad / scrollbar), and in-diff text search (`Ctrl/Cmd+F`).
+- **Row-Aligned Side-by-Side Diffs:** Instant non-blocking diff rendering with asynchronous cancellable `syntect` syntax highlighting, word/token intraline highlights, whisper-quiet collapsible context separators showing the enclosing function/class/section header on the left alongside centered expand controls (`↑ +20`, `Expand all`, `↓ +20`), an interactive overview change bar, synced horizontal scrolling (`Shift+Scroll` / trackpad / scrollbar), and in-diff text search (`Ctrl/Cmd+F`).
 - **Side-by-Side Image & SVG Diffs:** Compare `PNG`, `JPEG`, `WebP`, `GIF`, `BMP`, `TIFF`, `ICO`, `PNM`, and `SVG` files side by side with shared proportional Fit scaling, synchronized zoom & drag-pan, format/dimension/byte-delta metadata, a `Checkerboard` / `Dark` / `Light` transparency backdrop toggle, and a 1-click **`Image` / `Source`** toggle (`v`) for `.svg` files.
 - **Focused Chrome & Cross-Platform Windowing:** Single unified 38 px header bar integrating Wayland client-side drag and min/max/close controls (with native server-side decorations where supported), plus a clean `View ▾` settings popover and bundled `Liberation Mono` across Linux, macOS, and Windows.
 - **Strictly Read-Only & Live Reload:** Zero mutations to files or Git state, with debounced background reload and automatic stale-review invalidation if a reviewed file changes underneath you.
@@ -144,6 +144,7 @@ diffed/
 │   │       ├── image.rs           # Image/SVG sniffing, dimension guardrails & viewport math
 │   │       ├── highlight.rs       # Guarded syntect highlighter & UTF-8 span merger
 │   │       ├── fold.rs            # O(log K) context folding projection
+│   │       ├── context.rs         # Language-aware enclosing scope/function headers for fold strips
 │   │       ├── search.rs          # Unicode-safe in-diff search
 │   │       ├── review.rs          # Session review state & stale-digest invalidation
 │   │       ├── tree.rs            # Compacted directory tree, rename/delete hints & rollups

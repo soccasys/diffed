@@ -15,8 +15,9 @@ use diffed_core::{
     IMAGE_PANE_PADDING, ImageBackdrop, ImageDimensions, ImageViewportState, ImageZoomMode,
     PendingScope, RangeSemantics, RangeViewMode, RelPath, ReviewState, Side, SideLine, ThemeKind,
     WatchSignal, WatchStatus, WhitespaceMode, ancestor_dir_prefixes, build_file_tree,
-    compute_file_diff_with_path, highlight_text_diff_cancellable, is_svg_pair, merge_styled_runs,
-    open_source_for_target, parse_git_spec_target, tree_file_order, warm_syntax_assets,
+    compute_file_diff_with_path, fold_context_header, highlight_text_diff_cancellable, is_svg_pair,
+    merge_styled_runs, open_source_for_target, parse_git_spec_target, tree_file_order,
+    warm_syntax_assets,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -4525,11 +4526,17 @@ impl WorkspaceView {
             // Torn-paper sawtooth separator clearly marking a discontinuity of hidden lines
             DisplayRow::FoldBanner {
                 segment_idx,
+                start_aligned,
                 hidden_lines,
-                ..
             } => {
                 let fold_bg = t.fold_bg;
                 let fold_edge = t.fold_edge;
+                let context_header = fold_context_header(
+                    td,
+                    Some(&af.entry.path),
+                    start_aligned.0,
+                    hidden_lines,
+                );
 
                 Some(
                     div()
@@ -4558,66 +4565,90 @@ impl WorkspaceView {
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .justify_center()
-                                .gap(px(8.0))
+                                .gap(px(10.0))
                                 .text_xs()
                                 .text_color(t.text_muted)
+                                // Left: enclosing function / scope context (truncated cleanly before center controls)
                                 .child(
                                     div()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(t.text_muted)
-                                        .child(format!("⋯  {hidden_lines} unchanged lines")),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .text_xs()
+                                        .text_color(t.text)
+                                        .when_some(context_header, |el, ctx| el.child(ctx)),
                                 )
-                                .child(div().text_color(t.text_dim).child("·"))
+                                // Center: unchanged line count & incremental expand controls
                                 .child(
-                                    fold_link(
-                                        SharedString::from(format!("fold-up-{segment_idx}")),
-                                        "↑ +20",
-                                        &t,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(af) = this.active_file.as_mut() {
-                                                af.fold.expand_down(segment_idx, 20);
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ),
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(t.text_muted)
+                                                .child(format!("⋯  {hidden_lines} unchanged lines")),
+                                        )
+                                        .child(div().text_color(t.text_dim).child("·"))
+                                        .child(
+                                            fold_link(
+                                                SharedString::from(format!("fold-up-{segment_idx}")),
+                                                "↑ +20",
+                                                &t,
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if let Some(af) = this.active_file.as_mut() {
+                                                        af.fold.expand_down(segment_idx, 20);
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            fold_link(
+                                                SharedString::from(format!(
+                                                    "fold-all-{segment_idx}"
+                                                )),
+                                                "Expand all",
+                                                &t,
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if let Some(af) = this.active_file.as_mut() {
+                                                        af.fold.expand_segment(segment_idx);
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            fold_link(
+                                                SharedString::from(format!("fold-dn-{segment_idx}")),
+                                                "↓ +20",
+                                                &t,
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if let Some(af) = this.active_file.as_mut() {
+                                                        af.fold.expand_up(segment_idx, 20);
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                        .child(div().text_color(t.text_muted).child("⋯")),
                                 )
-                                .child(
-                                    fold_link(
-                                        SharedString::from(format!("fold-all-{segment_idx}")),
-                                        "Expand all",
-                                        &t,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(af) = this.active_file.as_mut() {
-                                                af.fold.expand_segment(segment_idx);
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    fold_link(
-                                        SharedString::from(format!("fold-dn-{segment_idx}")),
-                                        "↓ +20",
-                                        &t,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(af) = this.active_file.as_mut() {
-                                                af.fold.expand_up(segment_idx, 20);
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                                .child(div().text_color(t.text_muted).child("⋯")),
+                                // Right: symmetric spacer keeping expand controls centered over the divider
+                                .child(div().flex_1().min_w_0()),
                         )
                         .into_any_element(),
                 )
