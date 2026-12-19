@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+description = "Headless diff, Git inspection, image sniffing, syntax highlighting, and review engine for diffed"
 
 [dependencies]
 blake3.workspace = true

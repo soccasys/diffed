@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+description = "A native, strictly read-only graphical diff and local Git code review application built in Rust with GPUI"
+readme = "../../README.md"
+keywords = ["diff", "git", "code-review", "gpui", "gui"]
+categories = ["development-tools", "gui"]
 
 [dependencies]
 clap.workspace = true

@@ -10,6 +10,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.95"
+repository = "https://github.com/soccasys/diffed"
 
 [workspace.dependencies]
 blake3 = "1.8"
@@ -57,3 +58,6 @@ opt-level = 3
 
 [profile.dev.package.blake3]
 opt-level = 3
+
+[profile.release]
+strip = "symbols"

@@ -15,15 +15,32 @@
 
 ### Prerequisites
 
-- **Rust toolchain:** Rust `1.95+` (`cargo`, `rustc`, edition `2024`).
-- **Linux:** Wayland and/or X11 libraries plus Vulkan/GPU drivers required by GPUI (`wgpu`).
-- **macOS / Windows:** Standard native platform SDKs required by GPUI.
+- **Rust toolchain:** Rust `1.95+` (`cargo`, `rustc`, edition `2024`) when building from source.
+- **Linux (Wayland & X11):**
+  - **Runtime packages (Ubuntu / Debian):**
+    ```bash
+    sudo apt install \
+      libxcb1 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 \
+      libfontconfig1 libvulkan1 mesa-vulkan-drivers libegl1
+    ```
+  - **Build-time packages (Ubuntu / Debian, when compiling from source):**
+    ```bash
+    sudo apt install pkg-config libfreetype-dev libfontconfig1-dev libwayland-dev \
+      libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev
+    ```
+- **macOS:** Xcode Command Line Tools (`xcode-select --install`, for Metal).
+- **Windows:** Visual Studio C++ Build Tools / Windows 10+ SDK (`x86_64-pc-windows-msvc`, for Direct3D 11).
 
-### Build & Run
+### Build, Install & Run
+
+Prebuilt binaries for Linux, macOS (`aarch64` & `x86_64`), and Windows are published on [GitHub Releases](https://github.com/soccasys/diffed/releases).
 
 ```bash
 # Build the workspace (use -j 1 on memory-constrained systems)
-cargo build -p diffed -j 1
+cargo build --release -p diffed -j 1
+
+# Or install `diffed` directly onto your PATH (~/.cargo/bin/diffed)
+cargo install --path crates/diffed -j 1
 
 # Run on pending changes in the current Git repository
 cargo run -p diffed -j 1
