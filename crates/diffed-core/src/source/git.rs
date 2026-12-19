@@ -535,9 +535,25 @@ fn build_pending_snapshot(
     let mut warnings = Vec::new();
 
     // Never call `Outcome::write_changes()` — strictly read-only (`NFR-4`).
-    let iter = repo
+    // Explicitly configure dirwalk with `EmissionMode::Matching` so files inside newly created
+    // subdirectories are emitted individually (rather than collapsed into a single directory
+    // entry) and so `include_untracked: true` works even if `status.showUntrackedFiles = no`
+    // in Git config, while `gix` still enforces `.gitignore`, `.git/info/exclude`, and global excludes.
+    let mut status = repo
         .status(gix::progress::Discard)
-        .map_err(|e| TargetError::Git(e.to_string()))?
+        .map_err(|e| TargetError::Git(e.to_string()))?;
+    if include_untracked && scope != PendingScope::Staged {
+        let mut dirwalk_opts = repo
+            .dirwalk_options()
+            .map_err(|e| TargetError::Git(e.to_string()))?;
+        dirwalk_opts.set_emit_untracked(gix::dir::walk::EmissionMode::Matching);
+        status = status.index_worktree_options_mut(|opts| {
+            opts.dirwalk_options = Some(dirwalk_opts);
+        });
+    } else {
+        status = status.untracked_files(gix::status::UntrackedFiles::None);
+    }
+    let iter = status
         .into_iter(Vec::<gix::bstr::BString>::new())
         .map_err(|e| TargetError::Git(e.to_string()))?;
 
@@ -864,13 +880,16 @@ fn index_worktree_item_to_entry(
             if !matches!(entry.status, gix::dir::entry::Status::Untracked) {
                 return None;
             }
-            // Skip bare directory placeholders; only show files/symlinks.
-            if matches!(entry.disk_kind, Some(gix::dir::entry::Kind::Directory)) {
+            // Skip bare directory or nested-repo placeholders; only show files/symlinks.
+            if matches!(
+                entry.disk_kind,
+                Some(gix::dir::entry::Kind::Directory | gix::dir::entry::Kind::Repository)
+            ) {
                 return None;
             }
             let path = RelPath::new(entry.rela_path.to_str_lossy());
             let disk_path = workdir.join(path.as_str());
-            if disk_path.is_dir() {
+            if fs::symlink_metadata(&disk_path).is_ok_and(|m| m.file_type().is_dir()) {
                 return None;
             }
             let right_ref = SideRef::DiskFile { path: disk_path };
@@ -1587,5 +1606,82 @@ mod tests {
         // Core Invariant 1: strictly read-only.
         let after = snapshot_tree_digests(root);
         assert_eq!(before, after, "list_refs must never mutate repository or .git");
+    }
+
+    #[test]
+    fn git_pending_detects_subdirectory_changes_and_respects_gitignore() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+
+        run_git(root, &["init", "-b", "main"]);
+        // Even if user/repo config disables untracked files, `include_untracked: true` must honor our flag.
+        run_git(root, &["config", "status.showUntrackedFiles", "no"]);
+
+        fs::write(root.join(".gitignore"), "ignored_dir/\n*.log\n").unwrap();
+        fs::create_dir_all(root.join("src/nested")).unwrap();
+        fs::write(root.join("src/.gitignore"), "generated/\n").unwrap();
+        fs::write(root.join("src/nested/tracked.rs"), "fn v1() {}\n").unwrap();
+        run_git(root, &["add", "."]);
+        run_git(root, &["commit", "-m", "init with nested tracked file and gitignores"]);
+
+        // 1. Update tracked file in nested subdirectory.
+        fs::write(root.join("src/nested/tracked.rs"), "fn v2() {}\n").unwrap();
+        // 2. Add untracked file in existing tracked subdirectory.
+        fs::write(root.join("src/extra.rs"), "fn extra() {}\n").unwrap();
+        // 3. Add untracked files inside a brand-new multi-level untracked subdirectory.
+        fs::create_dir_all(root.join("brand_new/deep/leaf")).unwrap();
+        fs::write(root.join("brand_new/top.txt"), "top\n").unwrap();
+        fs::write(root.join("brand_new/deep/leaf/added.rs"), "fn added() {}\n").unwrap();
+        // 4. Add ignored files in root-ignored and nested-ignored subdirectories.
+        fs::create_dir_all(root.join("ignored_dir/sub")).unwrap();
+        fs::write(root.join("ignored_dir/sub/skip.txt"), "ignored\n").unwrap();
+        fs::create_dir_all(root.join("src/generated/sub")).unwrap();
+        fs::write(root.join("src/generated/sub/out.rs"), "ignored by nested gitignore\n").unwrap();
+        fs::write(root.join("brand_new/deep/debug.log"), "ignored by glob\n").unwrap();
+
+        let before = snapshot_tree_digests(root);
+        let source = GitDiffSource::open(root).unwrap();
+
+        let all_pending = source
+            .build_snapshot(&ComparisonTarget::GitPending {
+                repo_root: root.to_path_buf(),
+                scope: PendingScope::AllPending,
+                include_untracked: true,
+            })
+            .unwrap();
+        let paths: Vec<&str> = all_pending.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "brand_new/deep/leaf/added.rs",
+                "brand_new/top.txt",
+                "src/extra.rs",
+                "src/nested/tracked.rs",
+            ]
+        );
+
+        let added = all_pending
+            .entries
+            .iter()
+            .find(|e| e.path.as_str() == "brand_new/deep/leaf/added.rs")
+            .unwrap();
+        assert_eq!(added.status, ChangeStatus::Untracked);
+        let pair = source.load_content(added);
+        assert!(pair.left.is_none());
+        assert_eq!(pair.right.as_deref(), Some(&b"fn added() {}\n"[..]));
+
+        // With `include_untracked: false`, only the modified tracked file remains.
+        let tracked_only = source
+            .build_snapshot(&ComparisonTarget::GitPending {
+                repo_root: root.to_path_buf(),
+                scope: PendingScope::AllPending,
+                include_untracked: false,
+            })
+            .unwrap();
+        let tracked_paths: Vec<&str> = tracked_only.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(tracked_paths, vec!["src/nested/tracked.rs"]);
+
+        let after = snapshot_tree_digests(root);
+        assert_eq!(before, after, "pending snapshot must remain strictly read-only");
     }
 }
