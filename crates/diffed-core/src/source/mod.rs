@@ -188,6 +188,48 @@ pub struct CommitInfo {
     pub formatted_time: String,
 }
 
+/// Classification of a Git reference surfaced in the in-app target picker (`FR-2`, `FR-6`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GitRefKind {
+    Head,
+    Tag,
+    LocalBranch,
+    RemoteBranch,
+}
+
+impl GitRefKind {
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Head => "HEAD",
+            Self::Tag => "TAG",
+            Self::LocalBranch => "BRANCH",
+            Self::RemoteBranch => "REMOTE",
+        }
+    }
+}
+
+/// Metadata for a Git reference (`HEAD`, tag, local branch, or remote branch) peeled to its commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitRefInfo {
+    /// Short display name (e.g. `HEAD`, `v1.2.0`, `main`, `origin/main`).
+    pub name: String,
+    /// Full Git reference name (e.g. `HEAD`, `refs/tags/v1.2.0`, `refs/heads/main`).
+    pub full_name: String,
+    pub kind: GitRefKind,
+    /// Full hex OID of the peeled target commit.
+    pub target_commit_id: String,
+    /// Abbreviated 8-character hex OID of the peeled target commit.
+    pub short_id: String,
+    /// Annotated tag summary (if present) or peeled commit subject line.
+    pub subject: String,
+    /// Unix timestamp in seconds (tagger date for annotated tags when present, else commit date).
+    pub timestamp: i64,
+    /// Human-readable UTC timestamp (`YYYY-MM-DD HH:MM UTC`).
+    pub formatted_time: String,
+    /// `true` when this ref points to an annotated Git tag object.
+    pub is_annotated: bool,
+}
+
 /// Active commit or commit-range context header (`FR-3`, `FR-20`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitContext {

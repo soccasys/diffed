@@ -4,8 +4,8 @@
 
 ## Highlights
 
-- **Unified Local Diffing:** Inspect Git pending changes (`All`, `Unstaged`, `Staged`, plus untracked files), single commits, contiguous commit ranges (`A..B` / `A...B`, or inclusive multi-commit selection in the `Ctrl/Cmd+P` picker), or any two arbitrary files or directories on disk (including drop-in `git difftool` usage).
-- **Commits + Directory Tree Sidebar & Guided Review:** View `All Changes (Combined)` alongside every commit in the range above a collapsible, compacted directory tree (with folder review rollups, deleted-subtree indicators, moved-directory & rename origin hints, and a `Tree`/`Flat` toggle), and click **`Mark Reviewed →`** (`r`) to auto-advance smoothly through unreviewed files.
+- **Unified Local Diffing:** Inspect Git pending changes (`All`, `Unstaged`, `Staged`, plus untracked files), single commits, contiguous commit ranges (`A..B` / `A...B`), Git tags & branches (via the tabbed `Ctrl/Cmd+P` picker with scrollable `Commits`, `Tags & Branches`, and `Files & Folders` tabs), or any two arbitrary files or directories on disk (including drop-in `git difftool` usage).
+- **Target Rail, Commits + Directory Tree Sidebar & Guided Review:** Switch comparison targets and pending scopes from the top-left of the sidebar (or diff header in single-file mode), view `All Changes (Combined)` alongside every commit in the range above a collapsible, compacted directory tree (with folder review rollups, deleted-subtree indicators, moved-directory & rename origin hints, and a `Tree`/`Flat` toggle), and click **`Mark Reviewed →`** (`r`) to auto-advance smoothly through unreviewed files.
 - **Row-Aligned Side-by-Side Diffs:** Instant non-blocking diff rendering with asynchronous cancellable `syntect` syntax highlighting, word/token intraline highlights, whisper-quiet collapsible context separators (`↑ +20`, `Expand all`, `↓ +20`), an interactive overview change bar, synced horizontal scrolling (`Shift+Scroll` / trackpad / scrollbar), and in-diff text search (`Ctrl/Cmd+F`).
 - **Side-by-Side Image & SVG Diffs:** Compare `PNG`, `JPEG`, `WebP`, `GIF`, `BMP`, `TIFF`, `ICO`, `PNM`, and `SVG` files side by side with shared proportional Fit scaling, synchronized zoom & drag-pan, format/dimension/byte-delta metadata, a `Checkerboard` / `Dark` / `Light` transparency backdrop toggle, and a 1-click **`Image` / `Source`** toggle (`v`) for `.svg` files.
 - **Focused Chrome & Cross-Platform Windowing:** Single unified 38 px header bar integrating Wayland client-side drag and min/max/close controls (with native server-side decorations where supported), plus a clean `View ▾` settings popover and bundled `Liberation Mono` across Linux, macOS, and Windows.
@@ -105,7 +105,7 @@ git difftool --extcmd="diffed"
 | `Ctrl/Cmd+Right` / `Ctrl/Cmd+Left` | Next / previous commit in range step-through mode |
 | `r` | Mark active file reviewed & auto-advance to next unreviewed file (or unmark) |
 | `Ctrl/Cmd+F` | Open in-diff search (`Enter` / `F3` next, `Shift+Enter` / `Shift+F3` prev) |
-| `Ctrl/Cmd+P` | Open target & commit picker (Shift-click then click to pick an inclusive range) |
+| `Ctrl/Cmd+P` | Open tabbed target picker (`Commits`, `Tags & Branches`, `Files & Folders` + pinned Pending strip) |
 | `Ctrl/Cmd+L` | Focus file path filter |
 | `F5` / `Ctrl/Cmd+R` | Reload active comparison target |
 | `z` | Toggle context folding (also in `View ▾`) |

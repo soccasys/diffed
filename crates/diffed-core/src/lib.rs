@@ -35,8 +35,9 @@ pub use review::{FileReviewStatus, ReviewProgress, ReviewState};
 pub use search::{DiffSearchState, SearchMatch, find_matches_in_line};
 pub use source::{
     ChangedFileEntry, CommitContext, CommitInfo, ComparisonTarget, DiffSnapshot, DiffSource,
-    FileContentPair, PendingScope, RangeSemantics, RangeViewMode, SideRef, TargetError,
-    fs::FsDiffSource, git::GitDiffSource, open_source_for_target, parse_git_spec_target,
+    FileContentPair, GitRefInfo, GitRefKind, PendingScope, RangeSemantics, RangeViewMode, SideRef,
+    TargetError, fs::FsDiffSource, git::GitDiffSource, open_source_for_target,
+    parse_git_spec_target,
 };
 pub use tree::{FileTreeRow, ancestor_dir_prefixes, build_file_tree, tree_file_order};
 pub use types::{

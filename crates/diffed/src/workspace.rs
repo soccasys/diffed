@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -11,10 +11,10 @@ use diffed_core::{
     AlignedRow, AlignedRowIndex, AlignedRowKind, ChangeStatus, ChangedFileEntry, CommitInfo,
     ComparisonTarget, DiffOptions, DiffSearchState, DiffSnapshot, DiffSource, DiffWatcher,
     DisplayRow, DisplayRowIndex, FileDiffBody, FileIdentity, FileReviewStatus, FileTreeRow,
-    FoldProjection, GenerationId, GitDiffSource, HighlightedDiff, IMAGE_PANE_PADDING,
-    ImageBackdrop, ImageDimensions, ImageViewportState, ImageZoomMode, PendingScope,
-    RangeSemantics, RangeViewMode, RelPath, ReviewState, Side, SideLine, ThemeKind, WatchSignal,
-    WatchStatus, WhitespaceMode, ancestor_dir_prefixes, build_file_tree,
+    FoldProjection, GenerationId, GitDiffSource, GitRefInfo, GitRefKind, HighlightedDiff,
+    IMAGE_PANE_PADDING, ImageBackdrop, ImageDimensions, ImageViewportState, ImageZoomMode,
+    PendingScope, RangeSemantics, RangeViewMode, RelPath, ReviewState, Side, SideLine, ThemeKind,
+    WatchSignal, WatchStatus, WhitespaceMode, ancestor_dir_prefixes, build_file_tree,
     compute_file_diff_with_path, highlight_text_diff_cancellable, is_svg_pair, merge_styled_runs,
     open_source_for_target, parse_git_spec_target, tree_file_order, warm_syntax_assets,
 };
@@ -143,9 +143,35 @@ enum ActiveInput {
     None,
     FileFilter,
     SearchQuery,
+    PickerCommitFilter,
+    PickerRefFilter,
     PickerGitSpec,
     PickerLeftPath,
     PickerRightPath,
+}
+
+/// Active tab inside the comparison target picker modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerTab {
+    Commits,
+    Refs,
+    Files,
+}
+
+/// Scope filter inside the `Refs` (Tags & Branches) picker tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefFilterScope {
+    All,
+    Tags,
+    Local,
+    Remote,
+}
+
+/// Which endpoint slot in the `Refs` tab (`Base` or `Target`) receives the next clicked ref.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefSlot {
+    Base,
+    Target,
 }
 
 /// Complete computed state for the currently selected file.
@@ -173,6 +199,8 @@ pub struct WorkspaceView {
 
     // Target & snapshot state
     target: Option<ComparisonTarget>,
+    /// Cached Git repository root so switching to a 2-way file/dir comparison does not hide Git tabs.
+    last_repo_root: Option<PathBuf>,
     source: Option<Arc<dyn DiffSource>>,
     snapshot: Option<DiffSnapshot>,
     snapshot_gen: GenerationId,
@@ -213,9 +241,21 @@ pub struct WorkspaceView {
     search_case_sensitive: bool,
     commit_body_expanded: bool,
 
-    // Target / commit picker modal state
+    // Target / commit / ref picker modal state
     picker_open: bool,
+    picker_tab: PickerTab,
+    picker_loading: bool,
     picker_recent_commits: Vec<CommitInfo>,
+    picker_refs: Vec<GitRefInfo>,
+    picker_commit_filter: String,
+    picker_ref_filter: String,
+    picker_ref_scope: RefFilterScope,
+    picker_ref_active_slot: RefSlot,
+    picker_ref_base: Option<GitRefInfo>,
+    picker_ref_target: Option<GitRefInfo>,
+    picker_ref_semantics: RangeSemantics,
+    picker_commits_scroll: UniformListScrollHandle,
+    picker_refs_scroll: UniformListScrollHandle,
     picker_git_spec: String,
     picker_left_path: String,
     picker_right_path: String,
@@ -234,6 +274,13 @@ impl WorkspaceView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
 
+        let initial_repo_root = config
+            .initial_target
+            .as_ref()
+            .and_then(|t| t.repo_root())
+            .cloned();
+        let initial_picker_open = config.initial_target.is_none();
+
         let mut view = Self {
             focus_handle,
             theme: UiTheme::for_kind(config.theme),
@@ -242,6 +289,7 @@ impl WorkspaceView {
             fold_enabled: config.fold_enabled,
 
             target: None,
+            last_repo_root: initial_repo_root,
             source: None,
             snapshot: None,
             snapshot_gen: GenerationId::default(),
@@ -271,15 +319,35 @@ impl WorkspaceView {
             image_drag_last: None,
             svg_source_mode: false,
 
-            active_input: ActiveInput::None,
+            active_input: if initial_picker_open {
+                ActiveInput::PickerLeftPath
+            } else {
+                ActiveInput::None
+            },
             view_menu_open: false,
             search_open: false,
             search_query: String::new(),
             search_case_sensitive: false,
             commit_body_expanded: false,
 
-            picker_open: config.initial_target.is_none(),
+            picker_open: initial_picker_open,
+            picker_tab: if initial_picker_open {
+                PickerTab::Files
+            } else {
+                PickerTab::Commits
+            },
+            picker_loading: false,
             picker_recent_commits: Vec::new(),
+            picker_refs: Vec::new(),
+            picker_commit_filter: String::new(),
+            picker_ref_filter: String::new(),
+            picker_ref_scope: RefFilterScope::All,
+            picker_ref_active_slot: RefSlot::Base,
+            picker_ref_base: None,
+            picker_ref_target: None,
+            picker_ref_semantics: RangeSemantics::TwoDot,
+            picker_commits_scroll: UniformListScrollHandle::new(),
+            picker_refs_scroll: UniformListScrollHandle::new(),
             picker_git_spec: String::new(),
             picker_left_path: String::new(),
             picker_right_path: String::new(),
@@ -325,9 +393,20 @@ impl WorkspaceView {
         self.error_banner = None;
 
         window.set_window_title(&format!("diffed — {}", target.short_title()));
+        if let Some(repo_root) = target.repo_root() {
+            self.last_repo_root = Some(repo_root.clone());
+        }
         self.target = Some(target.clone());
         self.start_watcher(&target, cx);
         self.reload_snapshot(false, cx);
+    }
+
+    fn effective_repo_root(&self) -> Option<PathBuf> {
+        self.target
+            .as_ref()
+            .and_then(|t| t.repo_root())
+            .cloned()
+            .or_else(|| self.last_repo_root.clone())
     }
 
     /// Synchronously applies a pre-built snapshot and source (used by headless GPUI tests).
@@ -339,6 +418,9 @@ impl WorkspaceView {
     ) {
         let source: Arc<dyn DiffSource> = Arc::from(open_source_for_target(&target).unwrap());
         let snapshot = source.build_snapshot(&target).unwrap();
+        if let Some(repo_root) = target.repo_root() {
+            self.last_repo_root = Some(repo_root.clone());
+        }
         self.target = Some(target);
         self.source = Some(source.clone());
         self.apply_snapshot(snapshot, false, cx);
@@ -979,9 +1061,10 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(repo_root) = self.target.as_ref().and_then(|t| t.repo_root()).cloned() else {
+        let Some(repo_root) = self.effective_repo_root() else {
             return;
         };
+        let reset_review = !matches!(self.target, Some(ComparisonTarget::GitPending { .. }));
         let include_untracked = match &self.target {
             Some(ComparisonTarget::GitPending {
                 include_untracked, ..
@@ -994,7 +1077,7 @@ impl WorkspaceView {
                 scope,
                 include_untracked,
             },
-            false,
+            reset_review,
             window,
             cx,
         );
@@ -1148,18 +1231,110 @@ impl WorkspaceView {
         self.view_menu_open = false;
         self.picker_open = true;
         self.picker_range_anchor = None;
-        self.active_input = ActiveInput::PickerGitSpec;
-        if let Some(repo_root) = self.target.as_ref().and_then(|t| t.repo_root()).cloned() {
+        self.picker_commit_filter.clear();
+        self.picker_ref_filter.clear();
+        self.picker_ref_active_slot = RefSlot::Base;
+
+        // Pre-populate file/dir paths when viewing a 2-way filesystem target.
+        match &self.target {
+            Some(ComparisonTarget::FilePair { left, right })
+            | Some(ComparisonTarget::DirPair { left, right, .. }) => {
+                self.picker_left_path = left.display().to_string();
+                self.picker_right_path = right.display().to_string();
+            }
+            _ => {}
+        }
+
+        let repo_root = self.effective_repo_root();
+        let has_repo = repo_root.is_some();
+
+        // Pick the most relevant initial tab for the currently active target.
+        let initial_tab = if !has_repo {
+            PickerTab::Files
+        } else {
+            match &self.target {
+                Some(ComparisonTarget::FilePair { .. } | ComparisonTarget::DirPair { .. }) => {
+                    PickerTab::Files
+                }
+                Some(ComparisonTarget::GitRange { base_spec, .. })
+                    if !base_spec.ends_with('^') =>
+                {
+                    PickerTab::Refs
+                }
+                _ => PickerTab::Commits,
+            }
+        };
+        self.select_picker_tab(initial_tab, cx);
+
+        if let Some(repo_root) = repo_root {
+            self.picker_loading = true;
+            let active_range = match &self.target {
+                Some(ComparisonTarget::GitRange {
+                    base_spec,
+                    tip_spec,
+                    semantics,
+                    ..
+                }) if !base_spec.ends_with('^') => {
+                    Some((base_spec.clone(), tip_spec.clone(), *semantics))
+                }
+                _ => None,
+            };
+
             cx.spawn(async move |weak, cx| {
-                let commits = cx
+                let (commits, refs) = cx
                     .background_spawn(async move {
-                        GitDiffSource::open(&repo_root)
-                            .and_then(|src| src.list_recent_commits(30))
-                            .unwrap_or_default()
+                        match GitDiffSource::open(&repo_root) {
+                            Ok(src) => {
+                                let commits = src.list_recent_commits(150).unwrap_or_default();
+                                let refs = src.list_refs().unwrap_or_default();
+                                (commits, refs)
+                            }
+                            Err(_) => (Vec::new(), Vec::new()),
+                        }
                     })
                     .await;
                 let _ = weak.update(cx, |this, cx| {
                     this.picker_recent_commits = commits;
+                    this.picker_refs = refs;
+                    this.picker_loading = false;
+
+                    // Pre-populate Refs tab slots from the active GitRange if matching, else default Target to HEAD.
+                    if let Some((base_spec, tip_spec, semantics)) = active_range {
+                        this.picker_ref_base = find_ref_matching_spec(&this.picker_refs, &base_spec);
+                        this.picker_ref_target = find_ref_matching_spec(&this.picker_refs, &tip_spec)
+                            .or_else(|| {
+                                this.picker_refs
+                                    .iter()
+                                    .find(|r| r.kind == GitRefKind::Head)
+                                    .cloned()
+                            });
+                        this.picker_ref_semantics = semantics;
+                    } else {
+                        // Refresh any previously selected Base/Target if still present; default Target to HEAD.
+                        if let Some(prev_base) = this.picker_ref_base.as_ref() {
+                            this.picker_ref_base = this
+                                .picker_refs
+                                .iter()
+                                .find(|r| r.full_name == prev_base.full_name)
+                                .cloned();
+                        }
+                        this.picker_ref_target = this
+                            .picker_ref_target
+                            .as_ref()
+                            .and_then(|prev| {
+                                this.picker_refs
+                                    .iter()
+                                    .find(|r| r.full_name == prev.full_name)
+                                    .cloned()
+                            })
+                            .or_else(|| {
+                                this.picker_refs
+                                    .iter()
+                                    .find(|r| r.kind == GitRefKind::Head)
+                                    .cloned()
+                            });
+                        this.picker_ref_semantics = RangeSemantics::TwoDot;
+                    }
                     cx.notify();
                 });
             })
@@ -1168,21 +1343,83 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn select_picker_tab(&mut self, tab: PickerTab, cx: &mut Context<Self>) {
+        if tab != PickerTab::Files && self.effective_repo_root().is_none() {
+            return;
+        }
+        self.picker_tab = tab;
+        self.picker_range_anchor = None;
+        self.active_input = match tab {
+            PickerTab::Commits => ActiveInput::PickerCommitFilter,
+            PickerTab::Refs => ActiveInput::PickerRefFilter,
+            PickerTab::Files => ActiveInput::PickerLeftPath,
+        };
+        cx.notify();
+    }
+
+    fn select_picker_ref(&mut self, ref_info: GitRefInfo, cx: &mut Context<Self>) {
+        match self.picker_ref_active_slot {
+            RefSlot::Base => {
+                self.picker_ref_base = Some(ref_info);
+                // Advance focus to Target so selecting a second ref (e.g. v1.0 -> v2.0) takes one click,
+                // while Target already defaults to HEAD so `Compare` is also immediately ready for v1.0..HEAD.
+                self.picker_ref_active_slot = RefSlot::Target;
+            }
+            RefSlot::Target => {
+                self.picker_ref_target = Some(ref_info);
+            }
+        }
+        cx.notify();
+    }
+
+    fn swap_picker_refs(&mut self, cx: &mut Context<Self>) {
+        std::mem::swap(&mut self.picker_ref_base, &mut self.picker_ref_target);
+        cx.notify();
+    }
+
+    fn can_submit_picker_refs(&self) -> bool {
+        match (&self.picker_ref_base, &self.picker_ref_target) {
+            (Some(base), Some(target)) => base.full_name != target.full_name,
+            _ => false,
+        }
+    }
+
+    fn submit_picker_refs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo_root) = self.effective_repo_root() else {
+            return;
+        };
+        let (Some(base), Some(target)) = (&self.picker_ref_base, &self.picker_ref_target) else {
+            return;
+        };
+        if base.full_name == target.full_name {
+            return;
+        }
+        let base_spec = disambiguated_ref_spec(base, &self.picker_refs);
+        let tip_spec = disambiguated_ref_spec(target, &self.picker_refs);
+        self.set_target(
+            ComparisonTarget::GitRange {
+                repo_root,
+                base_spec,
+                tip_spec,
+                semantics: self.picker_ref_semantics,
+                view: RangeViewMode::Combined,
+            },
+            true,
+            window,
+            cx,
+        );
+    }
+
     fn submit_picker_git_spec(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let spec = self.picker_git_spec.trim().to_string();
         if spec.is_empty() {
             return;
         }
-        let repo_root = self
-            .target
-            .as_ref()
-            .and_then(|t| t.repo_root())
-            .cloned()
-            .or_else(|| {
-                std::env::current_dir()
-                    .ok()
-                    .and_then(|cwd| GitDiffSource::discover_repo_root(&cwd))
-            });
+        let repo_root = self.effective_repo_root().or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|cwd| GitDiffSource::discover_repo_root(&cwd))
+        });
         let Some(repo_root) = repo_root else {
             self.error_banner = Some("No Git repository open for revision lookup".to_string());
             cx.notify();
@@ -1190,6 +1427,11 @@ impl WorkspaceView {
         };
         let target = parse_git_spec_target(repo_root, &spec);
         self.set_target(target, true, window, cx);
+    }
+
+    fn swap_picker_paths(&mut self, cx: &mut Context<Self>) {
+        std::mem::swap(&mut self.picker_left_path, &mut self.picker_right_path);
+        cx.notify();
     }
 
     fn submit_picker_paths(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1397,6 +1639,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.active_input == ActiveInput::None {
+            if self.picker_open {
+                return;
+            }
             let key = event.keystroke.key.as_str();
             let has_alt = event.keystroke.modifiers.alt;
             let has_cmd_or_ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
@@ -1456,6 +1701,33 @@ impl WorkspaceView {
             return;
         }
 
+        let key = event.keystroke.key.as_str();
+        let has_cmd_or_ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+        if has_cmd_or_ctrl && !event.keystroke.modifiers.alt && key == "v" {
+            if let Some(pasted) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let cleaned = pasted.lines().next().unwrap_or("").trim();
+                if !cleaned.is_empty() {
+                    let target_str = match self.active_input {
+                        ActiveInput::FileFilter => &mut self.file_filter,
+                        ActiveInput::SearchQuery => &mut self.search_query,
+                        ActiveInput::PickerCommitFilter => &mut self.picker_commit_filter,
+                        ActiveInput::PickerRefFilter => &mut self.picker_ref_filter,
+                        ActiveInput::PickerGitSpec => &mut self.picker_git_spec,
+                        ActiveInput::PickerLeftPath => &mut self.picker_left_path,
+                        ActiveInput::PickerRightPath => &mut self.picker_right_path,
+                        ActiveInput::None => return,
+                    };
+                    target_str.push_str(cleaned);
+                    if self.active_input == ActiveInput::SearchQuery {
+                        self.recompute_search(true, cx);
+                    }
+                    cx.notify();
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
         if event.keystroke.modifiers.control
             || event.keystroke.modifiers.platform
             || event.keystroke.modifiers.alt
@@ -1463,17 +1735,62 @@ impl WorkspaceView {
             return;
         }
 
-        let key = event.keystroke.key.as_str();
         match key {
             "escape" => {
+                if self.picker_open {
+                    self.picker_open = false;
+                }
                 self.active_input = ActiveInput::None;
                 cx.notify();
                 cx.stop_propagation();
+            }
+            "tab" => {
+                match self.active_input {
+                    ActiveInput::PickerLeftPath => {
+                        self.active_input = ActiveInput::PickerRightPath;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    ActiveInput::PickerRightPath => {
+                        self.active_input = ActiveInput::PickerLeftPath;
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
             }
             "enter" => {
                 match self.active_input {
                     ActiveInput::SearchQuery => {
                         self.step_search(!event.keystroke.modifiers.shift, cx);
+                    }
+                    ActiveInput::PickerCommitFilter => {
+                        let badges = commit_ref_badges_map(&self.picker_refs);
+                        let matched = filter_picker_commits(
+                            &self.picker_recent_commits,
+                            &badges,
+                            &self.picker_commit_filter,
+                        );
+                        if matched.len() == 1
+                            && let Some(repo_root) = self.effective_repo_root()
+                            && let Some(c) = self.picker_recent_commits.get(matched[0])
+                        {
+                            let rev_spec = c.id.clone();
+                            self.set_target(
+                                ComparisonTarget::GitCommit {
+                                    repo_root,
+                                    rev_spec,
+                                },
+                                true,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    ActiveInput::PickerRefFilter => {
+                        if self.can_submit_picker_refs() {
+                            self.submit_picker_refs(window, cx);
+                        }
                     }
                     ActiveInput::PickerGitSpec => {
                         self.submit_picker_git_spec(window, cx);
@@ -1492,6 +1809,8 @@ impl WorkspaceView {
                 let target_str = match self.active_input {
                     ActiveInput::FileFilter => &mut self.file_filter,
                     ActiveInput::SearchQuery => &mut self.search_query,
+                    ActiveInput::PickerCommitFilter => &mut self.picker_commit_filter,
+                    ActiveInput::PickerRefFilter => &mut self.picker_ref_filter,
                     ActiveInput::PickerGitSpec => &mut self.picker_git_spec,
                     ActiveInput::PickerLeftPath => &mut self.picker_left_path,
                     ActiveInput::PickerRightPath => &mut self.picker_right_path,
@@ -1509,6 +1828,8 @@ impl WorkspaceView {
                     let target_str = match self.active_input {
                         ActiveInput::FileFilter => &mut self.file_filter,
                         ActiveInput::SearchQuery => &mut self.search_query,
+                        ActiveInput::PickerCommitFilter => &mut self.picker_commit_filter,
+                        ActiveInput::PickerRefFilter => &mut self.picker_ref_filter,
                         ActiveInput::PickerGitSpec => &mut self.picker_git_spec,
                         ActiveInput::PickerLeftPath => &mut self.picker_left_path,
                         ActiveInput::PickerRightPath => &mut self.picker_right_path,
@@ -1527,20 +1848,10 @@ impl WorkspaceView {
 
     // ---- Rendering helpers ----
 
-    /// Single unified 38 px header bar combining brand/target breadcrumb, pending scope switch,
-    /// Wayland CSD drag area, review progress, Find, `View ▾` menu, and Wayland CSD window controls.
+    /// Single unified 38 px header bar combining brand wordmark, Wayland CSD drag area,
+    /// review progress, Find, `View ▾` menu, and Wayland CSD window controls.
     fn render_unified_header(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let title = self
-            .target
-            .as_ref()
-            .map(|tgt| tgt.short_title())
-            .unwrap_or_else(|| "Select target…".to_string());
-
-        let pending_scope = match &self.target {
-            Some(ComparisonTarget::GitPending { scope, .. }) => Some(*scope),
-            _ => None,
-        };
 
         let progress = self
             .snapshot
@@ -1569,108 +1880,22 @@ impl WorkspaceView {
             .border_b_1()
             .border_color(t.border)
             .child(
-                // Left: brand icon + wordmark + target selector + optional pending scope segment
+                // Left: brand icon + wordmark
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
+                    .when_some(titlebar_icon_image(), |el, icon| {
+                        el.child(img(icon).size(px(18.0)))
+                    })
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .when_some(titlebar_icon_image(), |el, icon| {
-                                el.child(img(icon).size(px(18.0)))
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.accent)
-                                    .child("diffed"),
-                            ),
-                    )
-                    .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
-                    .child(
-                        ghost_button("btn-target", &format!("{title} ▾"), false, &t)
-                            .font_weight(FontWeight::MEDIUM)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_target_picker(cx);
-                                }),
-                            ),
-                    )
-                    .when_some(pending_scope, |el, active_scope| {
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .p(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(t.sidebar_bg)
-                                .border_1()
-                                .border_color(t.border)
-                                .gap(px(2.0))
-                                .child(
-                                    segment_pill(
-                                        "scope-all",
-                                        "All",
-                                        active_scope == PendingScope::AllPending,
-                                        &t,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.set_pending_scope(
-                                                PendingScope::AllPending,
-                                                window,
-                                                cx,
-                                            )
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    segment_pill(
-                                        "scope-unstaged",
-                                        "Unstaged",
-                                        active_scope == PendingScope::Unstaged,
-                                        &t,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.set_pending_scope(
-                                                PendingScope::Unstaged,
-                                                window,
-                                                cx,
-                                            )
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    segment_pill(
-                                        "scope-staged",
-                                        "Staged",
-                                        active_scope == PendingScope::Staged,
-                                        &t,
-                                    )
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.set_pending_scope(PendingScope::Staged, window, cx)
-                                        }),
-                                    ),
-                                ),
-                        )
-                    }),
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.accent)
+                            .child("diffed"),
+                    ),
             )
             // Flexible draggable middle area for Wayland CSD
             .child(render_header_drag_spacer(window))
@@ -2348,6 +2573,183 @@ impl WorkspaceView {
         )
     }
 
+    /// Top-left comparison target selector + optional pending scope switcher pinned at the top of the sidebar.
+    fn render_target_sidebar_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let title = self
+            .target
+            .as_ref()
+            .map(|tgt| tgt.short_title())
+            .unwrap_or_else(|| "Select target…".to_string());
+        let pending_scope = match &self.target {
+            Some(ComparisonTarget::GitPending { scope, .. }) => Some(*scope),
+            _ => None,
+        };
+        let target_kind_label = match &self.target {
+            Some(ComparisonTarget::GitPending { .. }) => "PENDING",
+            Some(ComparisonTarget::GitCommit { .. }) => "COMMIT",
+            Some(ComparisonTarget::GitRange { .. }) => "COMPARE",
+            Some(ComparisonTarget::DirPair { .. }) => "FOLDERS",
+            Some(ComparisonTarget::FilePair { .. }) => "FILES",
+            None => "TARGET",
+        };
+        let shortcut_hint = if cfg!(target_os = "macos") {
+            "⌘P"
+        } else {
+            "Ctrl+P"
+        };
+
+        div()
+            .w_full()
+            .px(px(10.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(t.border)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_dim)
+                            .child(target_kind_label),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(t.text_dim)
+                            .child(shortcut_hint),
+                    ),
+            )
+            .child(
+                div()
+                    .id("btn-target")
+                    .w_full()
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(t.panel_bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(t.hover_bg).border_color(t.border_strong))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_target_picker(cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(t.text)
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .child("▾"),
+                    ),
+            )
+            .when_some(pending_scope, |el, active_scope| {
+                el.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .p(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(t.panel_bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .gap(px(2.0))
+                        .child(
+                            segment_pill(
+                                "scope-all",
+                                "All",
+                                active_scope == PendingScope::AllPending,
+                                &t,
+                            )
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.set_pending_scope(
+                                        PendingScope::AllPending,
+                                        window,
+                                        cx,
+                                    )
+                                }),
+                            ),
+                        )
+                        .child(
+                            segment_pill(
+                                "scope-unstaged",
+                                "Unstaged",
+                                active_scope == PendingScope::Unstaged,
+                                &t,
+                            )
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.set_pending_scope(
+                                        PendingScope::Unstaged,
+                                        window,
+                                        cx,
+                                    )
+                                }),
+                            ),
+                        )
+                        .child(
+                            segment_pill(
+                                "scope-staged",
+                                "Staged",
+                                active_scope == PendingScope::Staged,
+                                &t,
+                            )
+                            .flex_1()
+                            .flex()
+                            .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.set_pending_scope(PendingScope::Staged, window, cx)
+                                }),
+                            ),
+                        ),
+                )
+            })
+    }
+
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let filtered_refs = self.filtered_entries();
@@ -2397,6 +2799,7 @@ impl WorkspaceView {
             .border_color(t.border)
             .flex()
             .flex_col()
+            .child(self.render_target_sidebar_section(cx))
             .when_some(self.render_commits_sidebar_section(cx), |el, sec| {
                 el.child(sec)
             })
@@ -2805,6 +3208,15 @@ impl WorkspaceView {
     fn render_diff_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let Some(af) = &self.active_file else {
+            let is_single_file = self
+                .target
+                .as_ref()
+                .is_some_and(|tgt| tgt.is_single_file());
+            let target_title = self
+                .target
+                .as_ref()
+                .map(|tgt| tgt.short_title())
+                .unwrap_or_else(|| "Select target…".to_string());
             let empty_msg = if self.loading_snapshot || self.loading_file {
                 "Loading diff…"
             } else if self.snapshot.as_ref().is_some_and(|s| s.entries.is_empty()) {
@@ -2817,11 +3229,63 @@ impl WorkspaceView {
                 .h_full()
                 .bg(t.panel_bg)
                 .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(t.text_muted)
-                .child(empty_msg)
+                .flex_col()
+                .when(is_single_file, |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .h(px(34.0))
+                            .px(px(12.0))
+                            .bg(t.toolbar_bg)
+                            .border_b_1()
+                            .border_color(t.border)
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .child(
+                                ghost_button("btn-target", &format!("{target_title} ▾"), false, &t)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_target_picker(cx);
+                                        }),
+                                    ),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(t.text_muted)
+                                .child(empty_msg),
+                        )
+                        .when(self.target.is_none(), |el| {
+                            el.child(
+                                primary_review_button(
+                                    "empty-open-picker",
+                                    "Choose Comparison Target…",
+                                    true,
+                                    &t,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.open_target_picker(cx);
+                                    }),
+                                ),
+                            )
+                        }),
+                )
                 .into_any_element();
         };
 
@@ -2831,6 +3295,11 @@ impl WorkspaceView {
             .target
             .as_ref()
             .is_some_and(|tgt| tgt.is_single_file());
+        let single_file_title = self
+            .target
+            .as_ref()
+            .map(|tgt| tgt.short_title())
+            .unwrap_or_else(|| "Select target…".to_string());
         let has_more_unreviewed = self.next_unreviewed_file_after(&entry.id).is_some();
 
         // Check if all files in this stepped commit are reviewed and a next commit exists.
@@ -2921,6 +3390,26 @@ impl WorkspaceView {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
+                            .when(is_single_file, |el| {
+                                el.child(
+                                    ghost_button(
+                                        "btn-target",
+                                        &format!("{single_file_title} ▾"),
+                                        false,
+                                        &t,
+                                    )
+                                    .flex_shrink_0()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_target_picker(cx);
+                                        }),
+                                    ),
+                                )
+                                .child(div().w(px(1.0)).h(px(14.0)).flex_shrink_0().bg(t.border))
+                            })
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -4315,7 +4804,36 @@ impl WorkspaceView {
 
     fn render_target_picker_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let has_repo = self.target.as_ref().and_then(|tgt| tgt.repo_root()).is_some();
+        let has_repo = self.effective_repo_root().is_some();
+        let active_tab = if has_repo {
+            self.picker_tab
+        } else {
+            PickerTab::Files
+        };
+        let active_pending_scope = match &self.target {
+            Some(ComparisonTarget::GitPending { scope, .. }) => Some(*scope),
+            _ => None,
+        };
+        let tag_count = self
+            .picker_refs
+            .iter()
+            .filter(|r| r.kind == GitRefKind::Tag)
+            .count();
+        let branch_count = self
+            .picker_refs
+            .iter()
+            .filter(|r| r.kind == GitRefKind::LocalBranch)
+            .count();
+        let refs_tab_label = if !self.picker_loading && (tag_count > 0 || branch_count > 0) {
+            format!("Tags & Branches ({})", tag_count + branch_count)
+        } else {
+            "Tags & Branches".to_string()
+        };
+        let commits_tab_label = if !self.picker_loading && !self.picker_recent_commits.is_empty() {
+            format!("Commits ({})", self.picker_recent_commits.len())
+        } else {
+            "Commits".to_string()
+        };
 
         div()
             .id("target-picker-backdrop")
@@ -4336,8 +4854,8 @@ impl WorkspaceView {
             .child(
                 div()
                     .id("target-picker-card")
-                    .w(px(620.0))
-                    .max_h(px(600.0))
+                    .w(px(680.0))
+                    .max_h(px(620.0))
                     .p(px(16.0))
                     .rounded(px(8.0))
                     .bg(t.elevated_bg)
@@ -4347,6 +4865,7 @@ impl WorkspaceView {
                     .flex_col()
                     .gap(px(12.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    // Modal title row
                     .child(
                         div()
                             .flex()
@@ -4371,334 +4890,1122 @@ impl WorkspaceView {
                                 ),
                             ),
                     )
+                    // Pinned compact Git Pending Changes strip (when a Git repo is available)
                     .when(has_repo, |el| {
                         el.child(
                             div()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.panel_bg)
+                                .border_1()
+                                .border_color(t.border)
                                 .flex()
-                                .flex_col()
-                                .gap(px(6.0))
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
                                 .child(
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(t.text_muted)
-                                        .child("Git Pending Changes"),
+                                        .child("Pending Changes"),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(px(6.0))
-                                        .child(
-                                            segment_pill("pick-all", "All Pending", false, &t)
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.set_pending_scope(
-                                                            PendingScope::AllPending,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    }),
-                                                ),
-                                        )
-                                        .child(
-                                            segment_pill("pick-unstaged", "Unstaged", false, &t)
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.set_pending_scope(
-                                                            PendingScope::Unstaged,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    }),
-                                                ),
-                                        )
-                                        .child(
-                                            segment_pill("pick-staged", "Staged", false, &t)
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.set_pending_scope(
-                                                            PendingScope::Staged,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    }),
-                                                ),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(t.text_muted)
-                                        .child("Git Commit or Range (e.g. HEAD, main..HEAD, main...HEAD)"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .gap(px(6.0))
-                                        .child(
-                                            picker_input_box(
-                                                "picker-git-input",
-                                                &self.picker_git_spec,
-                                                "Enter commit hash or A..B / A...B range…",
-                                                self.active_input == ActiveInput::PickerGitSpec,
-                                                &t,
-                                            )
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.active_input = ActiveInput::PickerGitSpec;
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        )
-                                        .child(
-                                            primary_review_button("picker-git-go", "Open", true, &t)
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, window, cx| {
-                                                        this.submit_picker_git_spec(window, cx)
-                                                    }),
-                                                ),
-                                        ),
-                                ),
-                        )
-                    })
-                    .when(!self.picker_recent_commits.is_empty(), |el| {
-                        let anchor_ix = self.picker_range_anchor;
-                        let anchor_msg = match anchor_ix
-                            .and_then(|ix| self.picker_recent_commits.get(ix))
-                        {
-                            Some(c) => format!(
-                                "Inclusive range start: {} — click another commit to review all commits between them (inclusive)",
-                                c.short_id
-                            ),
-                            None => "Recent commits (click to view one; Shift-click to start an inclusive range)"
-                                .to_string(),
-                        };
-                        el.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.0))
                                 .child(
                                     div()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .justify_between()
-                                        .gap(px(6.0))
+                                        .gap(px(4.0))
                                         .child(
-                                            div()
-                                                .flex_1()
-                                                .text_xs()
-                                                .text_color(if anchor_ix.is_some() {
-                                                    t.accent
-                                                } else {
-                                                    t.text_dim
-                                                })
-                                                .child(anchor_msg),
-                                        )
-                                        .when(anchor_ix.is_some(), |inner| {
-                                            inner.child(
-                                                ghost_button("picker-cancel-range", "Cancel", false, &t)
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.picker_range_anchor = None;
-                                                            cx.notify();
-                                                        }),
-                                                    ),
+                                            segment_pill(
+                                                "pick-all",
+                                                "All Pending",
+                                                active_pending_scope
+                                                    == Some(PendingScope::AllPending),
+                                                &t,
                                             )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .max_h(px(260.0))
-                                        .overflow_hidden()
-                                        .rounded(px(4.0))
-                                        .border_1()
-                                        .border_color(t.border)
-                                        .bg(t.panel_bg)
-                                        .flex()
-                                        .flex_col()
-                                        .children(
-                                            self.picker_recent_commits
-                                                .iter()
-                                                .take(10)
-                                                .enumerate()
-                                                .map(|(ix, commit)| {
-                                                    let subj = commit.subject.clone();
-                                                    let is_anchor = anchor_ix == Some(ix);
-                                                    div()
-                                                        .id(("pick-commit", ix))
-                                                        .w_full()
-                                                        .h(px(26.0))
-                                                        .px(px(8.0))
-                                                        .flex()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap(px(8.0))
-                                                        .bg(if is_anchor {
-                                                            t.accent_bg
-                                                        } else {
-                                                            t.panel_bg
-                                                        })
-                                                        .border_l_2()
-                                                        .border_color(if is_anchor {
-                                                            t.accent
-                                                        } else {
-                                                            t.panel_bg
-                                                        })
-                                                        .cursor_pointer()
-                                                        .hover(move |s| s.bg(t.hover_bg))
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                                                let Some(repo_root) = this
-                                                                    .target
-                                                                    .as_ref()
-                                                                    .and_then(|tgt| tgt.repo_root())
-                                                                    .cloned()
-                                                                else {
-                                                                    return;
-                                                                };
-                                                                if let Some(start_ix) = this.picker_range_anchor.take() {
-                                                                    if let Some(target) = build_inclusive_picker_target(
-                                                                        repo_root,
-                                                                        &this.picker_recent_commits,
-                                                                        start_ix,
-                                                                        ix,
-                                                                    ) {
-                                                                        this.set_target(target, true, window, cx);
-                                                                    }
-                                                                } else if ev.modifiers.shift {
-                                                                    this.picker_range_anchor = Some(ix);
-                                                                    cx.notify();
-                                                                } else if let Some(c) = this.picker_recent_commits.get(ix) {
-                                                                    let rev_spec = c.id.clone();
-                                                                    this.set_target(
-                                                                        ComparisonTarget::GitCommit {
-                                                                            repo_root,
-                                                                            rev_spec,
-                                                                        },
-                                                                        true,
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                }
-                                                            }),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .font_family(MONO_FONT_FAMILY)
-                                                                .text_xs()
-                                                                .text_color(t.accent)
-                                                                .child(commit.short_id.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_1()
-                                                                .min_w_0()
-                                                                .overflow_hidden()
-                                                                .whitespace_nowrap()
-                                                                .text_xs()
-                                                                .text_color(t.text)
-                                                                .child(subj),
-                                                        )
-                                                        .when(is_anchor, |inner| {
-                                                            inner.child(
-                                                                div()
-                                                                    .px(px(5.0))
-                                                                    .rounded(px(3.0))
-                                                                    .bg(t.accent_bg)
-                                                                    .text_xs()
-                                                                    .text_color(t.accent)
-                                                                    .child("Start"),
-                                                            )
-                                                        })
-                                                        .child(
-                                                            div()
-                                                                .flex_shrink_0()
-                                                                .text_xs()
-                                                                .text_color(t.text_dim)
-                                                                .child(commit.author.clone()),
-                                                        )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.set_pending_scope(
+                                                        PendingScope::AllPending,
+                                                        window,
+                                                        cx,
+                                                    )
                                                 }),
+                                            ),
+                                        )
+                                        .child(
+                                            segment_pill(
+                                                "pick-unstaged",
+                                                "Unstaged",
+                                                active_pending_scope
+                                                    == Some(PendingScope::Unstaged),
+                                                &t,
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.set_pending_scope(
+                                                        PendingScope::Unstaged,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            segment_pill(
+                                                "pick-staged",
+                                                "Staged",
+                                                active_pending_scope == Some(PendingScope::Staged),
+                                                &t,
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.set_pending_scope(
+                                                        PendingScope::Staged,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                }),
+                                            ),
                                         ),
                                 ),
                         )
                     })
+                    // Tab bar
                     .child(
                         div()
+                            .w_full()
+                            .border_b_1()
+                            .border_color(t.border)
                             .flex()
-                            .flex_col()
-                            .gap(px(6.0))
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when(has_repo, |el| {
+                                el.child(
+                                    picker_tab_button(
+                                        "picker-tab-commits",
+                                        &commits_tab_label,
+                                        active_tab == PickerTab::Commits,
+                                        &t,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.select_picker_tab(PickerTab::Commits, cx);
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    picker_tab_button(
+                                        "picker-tab-refs",
+                                        &refs_tab_label,
+                                        active_tab == PickerTab::Refs,
+                                        &t,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.select_picker_tab(PickerTab::Refs, cx);
+                                        }),
+                                    ),
+                                )
+                            })
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_muted)
-                                    .child("2-Way File or Directory Comparison"),
-                            )
-                            .child(
-                                picker_input_box(
-                                    "picker-left-input",
-                                    &self.picker_left_path,
-                                    "Left file or directory path…",
-                                    self.active_input == ActiveInput::PickerLeftPath,
+                                picker_tab_button(
+                                    "picker-tab-files",
+                                    "Files & Folders",
+                                    active_tab == PickerTab::Files,
                                     &t,
                                 )
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, _, cx| {
-                                        this.active_input = ActiveInput::PickerLeftPath;
+                                        this.select_picker_tab(PickerTab::Files, cx);
+                                    }),
+                                ),
+                            ),
+                    )
+                    // Active tab body
+                    .child(match active_tab {
+                        PickerTab::Commits => self.render_picker_commits_tab(cx).into_any_element(),
+                        PickerTab::Refs => self.render_picker_refs_tab(cx).into_any_element(),
+                        PickerTab::Files => self.render_picker_files_tab(cx).into_any_element(),
+                    })
+                    // Shared manual Git revision/range footer on Git tabs
+                    .when(has_repo && active_tab != PickerTab::Files, |el| {
+                        let has_spec = !self.picker_git_spec.trim().is_empty();
+                        el.child(
+                            div()
+                                .w_full()
+                                .pt(px(8.0))
+                                .border_t_1()
+                                .border_color(t.border)
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_dim)
+                                        .child("Rev / Range"),
+                                )
+                                .child(
+                                    picker_input_box(
+                                        "picker-git-input",
+                                        &self.picker_git_spec,
+                                        "Manual spec: HEAD, v1.0..v2.0, main...HEAD, or commit SHA…",
+                                        self.active_input == ActiveInput::PickerGitSpec,
+                                        &t,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_input = ActiveInput::PickerGitSpec;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    primary_review_button("picker-git-go", "Open", has_spec, &t)
+                                        .when(has_spec, |btn| {
+                                            btn.on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.submit_picker_git_spec(window, cx)
+                                                }),
+                                            )
+                                        }),
+                                ),
+                        )
+                    }),
+            )
+    }
+
+    fn render_picker_commits_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let badges_map = commit_ref_badges_map(&self.picker_refs);
+        let filtered_indices = filter_picker_commits(
+            &self.picker_recent_commits,
+            &badges_map,
+            &self.picker_commit_filter,
+        );
+        let filtered_count = filtered_indices.len();
+        let anchor_ix = self.picker_range_anchor;
+        let anchor_msg = match anchor_ix.and_then(|ix| self.picker_recent_commits.get(ix)) {
+            Some(c) => format!(
+                "Inclusive range start: {} — click another commit to review all commits between them",
+                c.short_id
+            ),
+            None => {
+                "Click a commit to inspect it • Shift-click two commits for an inclusive range"
+                    .to_string()
+            }
+        };
+        let commits_snapshot = self.picker_recent_commits.clone();
+        let has_filter = !self.picker_commit_filter.is_empty();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            // Commit filter input
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        picker_input_box(
+                            "picker-commit-filter",
+                            &self.picker_commit_filter,
+                            "Filter commits by message, hash, author, or tag/branch…",
+                            self.active_input == ActiveInput::PickerCommitFilter,
+                            &t,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.active_input = ActiveInput::PickerCommitFilter;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .when(has_filter, |el| {
+                        el.child(
+                            ghost_button("picker-commit-filter-clear", "Clear", false, &t)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.picker_commit_filter.clear();
+                                        this.active_input = ActiveInput::PickerCommitFilter;
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                    }),
+            )
+            // Hint / anchor bar
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(if anchor_ix.is_some() {
+                                t.accent
+                            } else {
+                                t.text_dim
+                            })
+                            .child(anchor_msg),
+                    )
+                    .when(anchor_ix.is_some(), |inner| {
+                        inner.child(
+                            ghost_button("picker-cancel-range", "Cancel", false, &t)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.picker_range_anchor = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                    })
+                    .when(anchor_ix.is_none() && !self.picker_loading, |inner| {
+                        inner.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(t.text_dim)
+                                .child(format!(
+                                    "{filtered_count} commit{}",
+                                    if filtered_count == 1 { "" } else { "s" }
+                                )),
+                        )
+                    }),
+            )
+            // Scrollable virtualized commits list
+            .child(
+                div()
+                    .h(px(268.0))
+                    .w_full()
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.panel_bg)
+                    .overflow_hidden()
+                    .child(if self.picker_loading && self.picker_recent_commits.is_empty() {
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(t.text_dim)
+                            .child("Loading commits…")
+                            .into_any_element()
+                    } else if filtered_count == 0 {
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(t.text_dim)
+                            .child(if self.picker_recent_commits.is_empty() {
+                                "No commits found on HEAD."
+                            } else {
+                                "No commits match your filter."
+                            })
+                            .into_any_element()
+                    } else {
+                        uniform_list(
+                            "picker-commits-list",
+                            filtered_count,
+                            cx.processor(move |_this, range: Range<usize>, _window, cx| {
+                                range
+                                    .filter_map(|row_ix| {
+                                        let orig_ix = *filtered_indices.get(row_ix)?;
+                                        let commit = commits_snapshot.get(orig_ix)?;
+                                        let is_anchor = anchor_ix == Some(orig_ix);
+                                        let badges = badges_map
+                                            .get(&commit.id)
+                                            .map(Vec::as_slice)
+                                            .unwrap_or(&[]);
+                                        let visible_badges: Vec<(String, GitRefKind)> =
+                                            badges.iter().take(2).cloned().collect();
+                                        let extra_badges = badges.len().saturating_sub(2);
+                                        let hover_bg = t.hover_bg;
+
+                                        Some(
+                                            div()
+                                                .id(("pick-commit", orig_ix))
+                                                .w_full()
+                                                .h(px(28.0))
+                                                .px(px(8.0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .bg(if is_anchor {
+                                                    t.accent_bg
+                                                } else {
+                                                    t.panel_bg
+                                                })
+                                                .border_l_2()
+                                                .border_color(if is_anchor {
+                                                    t.accent
+                                                } else {
+                                                    t.panel_bg
+                                                })
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(
+                                                        move |this, ev: &MouseDownEvent, window, cx| {
+                                                            let Some(repo_root) =
+                                                                this.effective_repo_root()
+                                                            else {
+                                                                return;
+                                                            };
+                                                            if let Some(start_ix) =
+                                                                this.picker_range_anchor.take()
+                                                            {
+                                                                if let Some(target) =
+                                                                    build_inclusive_picker_target(
+                                                                        repo_root,
+                                                                        &this.picker_recent_commits,
+                                                                        start_ix,
+                                                                        orig_ix,
+                                                                    )
+                                                                {
+                                                                    this.set_target(
+                                                                        target, true, window, cx,
+                                                                    );
+                                                                }
+                                                            } else if ev.modifiers.shift {
+                                                                this.picker_range_anchor =
+                                                                    Some(orig_ix);
+                                                                cx.notify();
+                                                            } else if let Some(c) =
+                                                                this.picker_recent_commits
+                                                                    .get(orig_ix)
+                                                            {
+                                                                let rev_spec = c.id.clone();
+                                                                this.set_target(
+                                                                    ComparisonTarget::GitCommit {
+                                                                        repo_root,
+                                                                        rev_spec,
+                                                                    },
+                                                                    true,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .font_family(MONO_FONT_FAMILY)
+                                                        .text_xs()
+                                                        .text_color(t.accent)
+                                                        .child(commit.short_id.clone()),
+                                                )
+                                                .children(visible_badges.into_iter().map(
+                                                    |(name, kind)| {
+                                                        let color = ref_kind_color(kind, &t);
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(3.0))
+                                                            .bg(t.toolbar_bg)
+                                                            .border_1()
+                                                            .border_color(t.border)
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(color)
+                                                            .child(name)
+                                                    },
+                                                ))
+                                                .when(extra_badges > 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_xs()
+                                                            .text_color(t.text_dim)
+                                                            .child(format!("+{extra_badges}")),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_xs()
+                                                        .text_color(t.text)
+                                                        .child(commit.subject.clone()),
+                                                )
+                                                .when(is_anchor, |inner| {
+                                                    inner.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(5.0))
+                                                            .rounded(px(3.0))
+                                                            .bg(t.accent_bg)
+                                                            .text_xs()
+                                                            .text_color(t.accent)
+                                                            .child("Start"),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_xs()
+                                                        .text_color(t.text_dim)
+                                                        .child(commit.author.clone()),
+                                                ),
+                                        )
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .track_scroll(&self.picker_commits_scroll)
+                        .size_full()
+                        .into_any_element()
+                    }),
+            )
+    }
+
+    fn render_picker_refs_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let filtered_refs: Vec<GitRefInfo> = filter_picker_refs(
+            &self.picker_refs,
+            self.picker_ref_scope,
+            &self.picker_ref_filter,
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+        let filtered_count = filtered_refs.len();
+        let tags_count = self
+            .picker_refs
+            .iter()
+            .filter(|r| r.kind == GitRefKind::Tag)
+            .count();
+        let local_count = self
+            .picker_refs
+            .iter()
+            .filter(|r| r.kind == GitRefKind::LocalBranch)
+            .count();
+        let remote_count = self
+            .picker_refs
+            .iter()
+            .filter(|r| r.kind == GitRefKind::RemoteBranch)
+            .count();
+
+        let base_ref = self.picker_ref_base.clone();
+        let target_ref = self.picker_ref_target.clone();
+        let base_full = base_ref.as_ref().map(|r| r.full_name.clone());
+        let target_full = target_ref.as_ref().map(|r| r.full_name.clone());
+        let same_ref = base_full.is_some() && base_full == target_full;
+        let can_compare = self.can_submit_picker_refs();
+        let active_slot = self.picker_ref_active_slot;
+        let semantics = self.picker_ref_semantics;
+        let has_filter = !self.picker_ref_filter.is_empty();
+
+        let slot_hint = if same_ref {
+            "Choose two different refs to compare."
+        } else if active_slot == RefSlot::Base {
+            "Picking Base (left) — click a tag or branch below"
+        } else if can_compare {
+            "Picking Target (right) — click a ref below, or click Compare / press Enter"
+        } else {
+            "Picking Target (right) — click a tag or branch below"
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            // Base -> Target slot builder bar
+            .child(
+                div()
+                    .w_full()
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(t.panel_bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            // Base slot
+                            .child(
+                                ref_slot_button(
+                                    "picker-slot-base",
+                                    "BASE",
+                                    base_ref.as_ref(),
+                                    "Pick base tag / branch…",
+                                    active_slot == RefSlot::Base,
+                                    &t,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.picker_ref_active_slot = RefSlot::Base;
                                         cx.notify();
                                     }),
                                 ),
                             )
+                            // Two-dot (..) vs Three-dot (...) toggle
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .flex_row()
-                                    .gap(px(6.0))
+                                    .items_center()
+                                    .p(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.sidebar_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .gap(px(2.0))
                                     .child(
-                                        picker_input_box(
-                                            "picker-right-input",
-                                            &self.picker_right_path,
-                                            "Right file or directory path…",
-                                            self.active_input == ActiveInput::PickerRightPath,
+                                        segment_pill(
+                                            "picker-sem-twodot",
+                                            "..",
+                                            semantics == RangeSemantics::TwoDot,
                                             &t,
                                         )
+                                        .font_family(MONO_FONT_FAMILY)
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(|this, _, _, cx| {
-                                                this.active_input = ActiveInput::PickerRightPath;
+                                                this.picker_ref_semantics = RangeSemantics::TwoDot;
                                                 cx.notify();
                                             }),
                                         ),
                                     )
                                     .child(
-                                        primary_review_button("picker-paths-go", "Compare", true, &t)
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.submit_picker_paths(window, cx)
-                                                }),
-                                            ),
+                                        segment_pill(
+                                            "picker-sem-threedot",
+                                            "...",
+                                            semantics == RangeSemantics::ThreeDot,
+                                            &t,
+                                        )
+                                        .font_family(MONO_FONT_FAMILY)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.picker_ref_semantics =
+                                                    RangeSemantics::ThreeDot;
+                                                cx.notify();
+                                            }),
+                                        ),
                                     ),
+                            )
+                            // Target slot
+                            .child(
+                                ref_slot_button(
+                                    "picker-slot-target",
+                                    "TARGET",
+                                    target_ref.as_ref(),
+                                    "Pick target ref…",
+                                    active_slot == RefSlot::Target,
+                                    &t,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.picker_ref_active_slot = RefSlot::Target;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            // Swap Base <-> Target
+                            .child(
+                                ghost_button("picker-ref-swap", "⇄", false, &t).on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.swap_picker_refs(cx);
+                                    }),
+                                ),
+                            )
+                            // Compare CTA
+                            .child(
+                                primary_review_button(
+                                    "picker-ref-compare",
+                                    "Compare",
+                                    can_compare,
+                                    &t,
+                                )
+                                .when(can_compare, |btn| {
+                                    btn.on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.submit_picker_refs(window, cx);
+                                        }),
+                                    )
+                                }),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if same_ref {
+                                        t.warning_fg
+                                    } else {
+                                        t.text_dim
+                                    })
+                                    .child(slot_hint),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(t.text_dim)
+                                    .child(if semantics == RangeSemantics::TwoDot {
+                                        ".. direct tree diff"
+                                    } else {
+                                        "... merge-base diff"
+                                    }),
+                            ),
+                    ),
+            )
+            // Filter input + scope pills
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        picker_input_box(
+                            "picker-ref-filter",
+                            &self.picker_ref_filter,
+                            "Filter tags & branches by name, hash, or message…",
+                            self.active_input == ActiveInput::PickerRefFilter,
+                            &t,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.active_input = ActiveInput::PickerRefFilter;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .when(has_filter, |el| {
+                        el.child(
+                            ghost_button("picker-ref-filter-clear", "Clear", false, &t)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.picker_ref_filter.clear();
+                                        this.active_input = ActiveInput::PickerRefFilter;
+                                        cx.notify();
+                                    }),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .p(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(t.panel_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .gap(px(2.0))
+                            .child(
+                                segment_pill(
+                                    "ref-scope-all",
+                                    "All",
+                                    self.picker_ref_scope == RefFilterScope::All,
+                                    &t,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.picker_ref_scope = RefFilterScope::All;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                segment_pill(
+                                    "ref-scope-tags",
+                                    &format!("Tags ({tags_count})"),
+                                    self.picker_ref_scope == RefFilterScope::Tags,
+                                    &t,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.picker_ref_scope = RefFilterScope::Tags;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                segment_pill(
+                                    "ref-scope-local",
+                                    &format!("Local ({local_count})"),
+                                    self.picker_ref_scope == RefFilterScope::Local,
+                                    &t,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.picker_ref_scope = RefFilterScope::Local;
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
+                            .child(
+                                segment_pill(
+                                    "ref-scope-remote",
+                                    &format!("Remote ({remote_count})"),
+                                    self.picker_ref_scope == RefFilterScope::Remote,
+                                    &t,
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.picker_ref_scope = RefFilterScope::Remote;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+            // Scrollable virtualized refs list
+            .child(
+                div()
+                    .h(px(210.0))
+                    .w_full()
+                    .rounded(px(5.0))
+                    .border_1()
+                    .border_color(t.border)
+                    .bg(t.panel_bg)
+                    .overflow_hidden()
+                    .child(if self.picker_loading && self.picker_refs.is_empty() {
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(t.text_dim)
+                            .child("Loading tags & branches…")
+                            .into_any_element()
+                    } else if filtered_count == 0 {
+                        let empty_text = match self.picker_ref_scope {
+                            RefFilterScope::Tags if tags_count == 0 => {
+                                "No Git tags found in this repository."
+                            }
+                            RefFilterScope::Remote if remote_count == 0 => {
+                                "No remote branches found in this repository."
+                            }
+                            _ => "No tags or branches match your filter.",
+                        };
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(t.text_dim)
+                            .child(empty_text)
+                            .into_any_element()
+                    } else {
+                        uniform_list(
+                            "picker-refs-list",
+                            filtered_count,
+                            cx.processor(move |_this, range: Range<usize>, _window, cx| {
+                                range
+                                    .filter_map(|ix| {
+                                        let r = filtered_refs.get(ix)?.clone();
+                                        let is_base = base_full.as_deref() == Some(&r.full_name);
+                                        let is_target =
+                                            target_full.as_deref() == Some(&r.full_name);
+                                        let is_selected = is_base || is_target;
+                                        let kind_color = ref_kind_color(r.kind, &t);
+                                        let date_short: String =
+                                            r.formatted_time.chars().take(10).collect();
+                                        let hover_bg = t.hover_bg;
+                                        let click_ref = r.clone();
+
+                                        Some(
+                                            div()
+                                                .id(("pick-ref", ix))
+                                                .w_full()
+                                                .h(px(30.0))
+                                                .px(px(8.0))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .bg(if is_selected {
+                                                    t.accent_bg
+                                                } else {
+                                                    t.panel_bg
+                                                })
+                                                .border_l_2()
+                                                .border_color(if is_selected {
+                                                    t.accent
+                                                } else {
+                                                    t.panel_bg
+                                                })
+                                                .cursor_pointer()
+                                                .hover(move |s| s.bg(hover_bg))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.select_picker_ref(
+                                                            click_ref.clone(),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(50.0))
+                                                        .flex_shrink_0()
+                                                        .px(px(4.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(t.toolbar_bg)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .flex()
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(kind_color)
+                                                        .child(r.kind.badge()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .max_w(px(180.0))
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .font_family(MONO_FONT_FAMILY)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(t.text)
+                                                        .child(r.name.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .font_family(MONO_FONT_FAMILY)
+                                                        .text_xs()
+                                                        .text_color(t.text_dim)
+                                                        .child(r.short_id.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .text_xs()
+                                                        .text_color(t.text_muted)
+                                                        .child(r.subject.clone()),
+                                                )
+                                                .when(is_base, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(5.0))
+                                                            .rounded(px(3.0))
+                                                            .bg(t.accent_bg)
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(t.accent)
+                                                            .child("Base"),
+                                                    )
+                                                })
+                                                .when(is_target, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(5.0))
+                                                            .rounded(px(3.0))
+                                                            .bg(t.accent_bg)
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(t.accent)
+                                                            .child("Target"),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .font_family(MONO_FONT_FAMILY)
+                                                        .text_xs()
+                                                        .text_color(t.text_dim)
+                                                        .child(date_short),
+                                                ),
+                                        )
+                                    })
+                                    .collect()
+                            }),
+                        )
+                        .track_scroll(&self.picker_refs_scroll)
+                        .size_full()
+                        .into_any_element()
+                    }),
+            )
+    }
+
+    fn render_picker_files_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = self.theme;
+        let can_compare =
+            !self.picker_left_path.trim().is_empty() && !self.picker_right_path.trim().is_empty();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .py(px(4.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_muted)
+                            .child("Left (Base) file or directory"),
+                    )
+                    .child(
+                        picker_input_box(
+                            "picker-left-input",
+                            &self.picker_left_path,
+                            "Left file or directory path…",
+                            self.active_input == ActiveInput::PickerLeftPath,
+                            &t,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.active_input = ActiveInput::PickerLeftPath;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_muted)
+                            .child("Right (Target) file or directory"),
+                    )
+                    .child(
+                        picker_input_box(
+                            "picker-right-input",
+                            &self.picker_right_path,
+                            "Right file or directory path…",
+                            self.active_input == ActiveInput::PickerRightPath,
+                            &t,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.active_input = ActiveInput::PickerRightPath;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                ghost_button("picker-paths-swap", "⇄ Swap Sides", false, &t)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.swap_picker_paths(cx);
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_dim)
+                                    .child("Tab switches fields • Enter compares"),
+                            ),
+                    )
+                    .child(
+                        primary_review_button("picker-paths-go", "Compare", can_compare, &t)
+                            .when(can_compare, |btn| {
+                                btn.on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.submit_picker_paths(window, cx)
+                                    }),
+                                )
+                            }),
                     ),
             )
     }
@@ -5210,6 +6517,7 @@ fn picker_input_box(
     div()
         .id(id)
         .flex_1()
+        .min_w_0()
         .h(px(28.0))
         .px(px(8.0))
         .rounded(px(4.0))
@@ -5218,6 +6526,8 @@ fn picker_input_box(
         .border_color(if active { t.accent } else { t.border })
         .flex()
         .items_center()
+        .overflow_hidden()
+        .whitespace_nowrap()
         .font_family(MONO_FONT_FAMILY)
         .text_xs()
         .text_color(if value.is_empty() { t.text_dim } else { t.text })
@@ -5226,6 +6536,232 @@ fn picker_input_box(
         } else {
             value.to_string()
         })
+}
+
+fn picker_tab_button(
+    id: impl Into<gpui::ElementId>,
+    label: &str,
+    active: bool,
+    t: &UiTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let hover = t.hover_bg;
+    let text = t.text;
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(6.0))
+        .border_b_2()
+        .border_color(if active { t.accent } else { t.elevated_bg })
+        .text_xs()
+        .font_weight(if active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active { t.text } else { t.text_muted })
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover).text_color(text))
+        .child(label.to_string())
+}
+
+fn ref_slot_button(
+    id: impl Into<gpui::ElementId>,
+    slot_label: &str,
+    selected: Option<&GitRefInfo>,
+    placeholder: &str,
+    active: bool,
+    t: &UiTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let hover = t.hover_bg;
+    let border_strong = t.border_strong;
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .h(px(36.0))
+        .px(px(8.0))
+        .rounded(px(5.0))
+        .bg(if active { t.accent_bg } else { t.sidebar_bg })
+        .border_1()
+        .border_color(if active { t.accent } else { t.border })
+        .flex()
+        .flex_col()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| {
+            if active {
+                s
+            } else {
+                s.bg(hover).border_color(border_strong)
+            }
+        })
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if active { t.accent } else { t.text_dim })
+                .child(slot_label.to_string()),
+        )
+        .child(match selected {
+            Some(r) => {
+                let kind_color = ref_kind_color(r.kind, t);
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(kind_color)
+                            .child(r.kind.badge()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_xs()
+                            .text_color(t.text)
+                            .child(r.name.clone()),
+                    )
+                    .into_any_element()
+            }
+            None => div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_xs()
+                .text_color(t.text_dim)
+                .child(placeholder.to_string())
+                .into_any_element(),
+        })
+}
+
+fn ref_kind_color(kind: GitRefKind, t: &UiTheme) -> gpui::Rgba {
+    match kind {
+        GitRefKind::Head => t.accent,
+        GitRefKind::Tag => t.gutter_modified,
+        GitRefKind::LocalBranch => t.gutter_added,
+        GitRefKind::RemoteBranch => t.badge_renamed,
+    }
+}
+
+/// Returns the cleanest unambiguous Git revision spec for `selected`.
+/// Uses the short display name unless another ref shares that short name (e.g. a branch and a tag
+/// both named `v1.0`), in which case it falls back to the canonical `full_name` (`refs/tags/...`).
+fn disambiguated_ref_spec(selected: &GitRefInfo, all_refs: &[GitRefInfo]) -> String {
+    if selected.kind == GitRefKind::Head {
+        return "HEAD".to_string();
+    }
+    let collisions = all_refs
+        .iter()
+        .filter(|r| r.name == selected.name && r.full_name != selected.full_name)
+        .count();
+    if collisions > 0 {
+        selected.full_name.clone()
+    } else {
+        selected.name.clone()
+    }
+}
+
+/// Finds a loaded [`GitRefInfo`] matching either a canonical or short revision spec string.
+fn find_ref_matching_spec(refs: &[GitRefInfo], spec: &str) -> Option<GitRefInfo> {
+    refs.iter()
+        .find(|r| r.full_name == spec)
+        .or_else(|| refs.iter().find(|r| r.name == spec))
+        .cloned()
+}
+
+/// Filters loaded Git refs by scope pill and case-insensitive substring query.
+///
+/// `RefFilterScope::All` intentionally excludes remote branches (`origin/*`) so stale remote
+/// refs do not drown out `HEAD`, tags, and local branches; remote branches remain 1 click away
+/// under `RefFilterScope::Remote`.
+fn filter_picker_refs<'a>(
+    refs: &'a [GitRefInfo],
+    scope: RefFilterScope,
+    query: &str,
+) -> Vec<&'a GitRefInfo> {
+    let q = query.trim().to_lowercase();
+    refs.iter()
+        .filter(|r| match scope {
+            RefFilterScope::All => matches!(
+                r.kind,
+                GitRefKind::Head | GitRefKind::Tag | GitRefKind::LocalBranch
+            ),
+            RefFilterScope::Tags => r.kind == GitRefKind::Tag,
+            RefFilterScope::Local => matches!(r.kind, GitRefKind::Head | GitRefKind::LocalBranch),
+            RefFilterScope::Remote => r.kind == GitRefKind::RemoteBranch,
+        })
+        .filter(|r| {
+            q.is_empty()
+                || r.name.to_lowercase().contains(&q)
+                || r.short_id.to_lowercase().contains(&q)
+                || r.subject.to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// Maps peeled commit OIDs to inline tag and local-branch badges for the `Commits` picker tab.
+fn commit_ref_badges_map(refs: &[GitRefInfo]) -> HashMap<String, Vec<(String, GitRefKind)>> {
+    let mut map: HashMap<String, Vec<(String, GitRefKind)>> = HashMap::new();
+    for r in refs {
+        if matches!(r.kind, GitRefKind::Tag | GitRefKind::LocalBranch) {
+            map.entry(r.target_commit_id.clone())
+                .or_default()
+                .push((r.name.clone(), r.kind));
+        }
+    }
+    for list in map.values_mut() {
+        list.sort_by(|a, b| {
+            let rank = |k: GitRefKind| match k {
+                GitRefKind::Tag => 0,
+                GitRefKind::LocalBranch => 1,
+                GitRefKind::Head => 2,
+                GitRefKind::RemoteBranch => 3,
+            };
+            rank(a.1).cmp(&rank(b.1)).then_with(|| a.0.cmp(&b.0))
+        });
+    }
+    map
+}
+
+/// Filters recent commits by case-insensitive query against subject, hash, author, or ref badges,
+/// returning original indices into `commits` so Shift-click range selection remains exact.
+fn filter_picker_commits(
+    commits: &[CommitInfo],
+    ref_badges: &HashMap<String, Vec<(String, GitRefKind)>>,
+    query: &str,
+) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    commits
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            if q.is_empty() {
+                return true;
+            }
+            if c.subject.to_lowercase().contains(&q)
+                || c.short_id.to_lowercase().contains(&q)
+                || c.id.to_lowercase().contains(&q)
+                || c.author.to_lowercase().contains(&q)
+            {
+                return true;
+            }
+            ref_badges
+                .get(&c.id)
+                .is_some_and(|badges| badges.iter().any(|(name, _)| name.to_lowercase().contains(&q)))
+        })
+        .map(|(ix, _)| ix)
+        .collect()
 }
 
 /// Finds the index of the [`diffed_core::DiffHunk`] containing `aligned_row`, if any, in $O(\log H)$.
@@ -5572,6 +7108,214 @@ mod tests {
             let af = view.active_file.as_ref().unwrap();
             assert!(matches!(af.body, FileDiffBody::Text(_)));
             assert!(af.svg_toggleable);
+        });
+    }
+
+    #[test]
+    fn picker_ref_disambiguation_and_filtering_work_accurately() {
+        let refs = vec![
+            GitRefInfo {
+                name: "HEAD".into(),
+                full_name: "HEAD".into(),
+                kind: GitRefKind::Head,
+                target_commit_id: "aaaa11110000".into(),
+                short_id: "aaaa1111".into(),
+                subject: "latest work".into(),
+                timestamp: 300,
+                formatted_time: "2026-03-01 00:00 UTC".into(),
+                is_annotated: false,
+            },
+            GitRefInfo {
+                name: "v1.0.0".into(),
+                full_name: "refs/tags/v1.0.0".into(),
+                kind: GitRefKind::Tag,
+                target_commit_id: "aaaa11110000".into(),
+                short_id: "aaaa1111".into(),
+                subject: "Release 1.0".into(),
+                timestamp: 250,
+                formatted_time: "2026-02-20 00:00 UTC".into(),
+                is_annotated: true,
+            },
+            GitRefInfo {
+                name: "release".into(),
+                full_name: "refs/tags/release".into(),
+                kind: GitRefKind::Tag,
+                target_commit_id: "bbbb22220000".into(),
+                short_id: "bbbb2222".into(),
+                subject: "tag release".into(),
+                timestamp: 200,
+                formatted_time: "2026-02-10 00:00 UTC".into(),
+                is_annotated: false,
+            },
+            GitRefInfo {
+                name: "release".into(),
+                full_name: "refs/heads/release".into(),
+                kind: GitRefKind::LocalBranch,
+                target_commit_id: "bbbb22220000".into(),
+                short_id: "bbbb2222".into(),
+                subject: "branch release".into(),
+                timestamp: 190,
+                formatted_time: "2026-02-09 00:00 UTC".into(),
+                is_annotated: false,
+            },
+            GitRefInfo {
+                name: "origin/main".into(),
+                full_name: "refs/remotes/origin/main".into(),
+                kind: GitRefKind::RemoteBranch,
+                target_commit_id: "aaaa11110000".into(),
+                short_id: "aaaa1111".into(),
+                subject: "latest work".into(),
+                timestamp: 180,
+                formatted_time: "2026-02-08 00:00 UTC".into(),
+                is_annotated: false,
+            },
+        ];
+
+        // Unique tag uses clean short name; colliding tag/branch fall back to canonical full_name.
+        assert_eq!(disambiguated_ref_spec(&refs[0], &refs), "HEAD");
+        assert_eq!(disambiguated_ref_spec(&refs[1], &refs), "v1.0.0");
+        assert_eq!(disambiguated_ref_spec(&refs[2], &refs), "refs/tags/release");
+        assert_eq!(disambiguated_ref_spec(&refs[3], &refs), "refs/heads/release");
+
+        // `All` scope excludes remote branches so stale remotes don't drown out tags/local branches.
+        let all = filter_picker_refs(&refs, RefFilterScope::All, "");
+        assert_eq!(all.len(), 4);
+        assert!(!all.iter().any(|r| r.kind == GitRefKind::RemoteBranch));
+
+        let tags = filter_picker_refs(&refs, RefFilterScope::Tags, "");
+        assert_eq!(tags.len(), 2);
+
+        let remote = filter_picker_refs(&refs, RefFilterScope::Remote, "origin");
+        assert_eq!(remote.len(), 1);
+        assert_eq!(remote[0].name, "origin/main");
+
+        // Commit filtering matches attached tag badges while preserving original indices.
+        let commits = vec![
+            CommitInfo {
+                id: "aaaa11110000".into(),
+                short_id: "aaaa1111".into(),
+                subject: "unrelated message".into(),
+                body: String::new(),
+                author: "Alice".into(),
+                formatted_time: String::new(),
+            },
+            CommitInfo {
+                id: "cccc33330000".into(),
+                short_id: "cccc3333".into(),
+                subject: "older commit".into(),
+                body: String::new(),
+                author: "Bob".into(),
+                formatted_time: String::new(),
+            },
+        ];
+        let badges = commit_ref_badges_map(&refs);
+        let by_tag = filter_picker_commits(&commits, &badges, "v1.0");
+        assert_eq!(by_tag, vec![0]);
+        let by_author = filter_picker_commits(&commits, &badges, "bob");
+        assert_eq!(by_author, vec![1]);
+    }
+
+    #[gpui::test]
+    fn headless_gpui_tabbed_picker_selects_tags_and_preserves_repo_root(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .output()
+                .expect("git command should run");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&["init", "-b", "main"]);
+        fs::write(root.join("lib.rs"), "pub fn version() -> u32 { 1 }\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "v1"]);
+        run_git(&["tag", "v0.1.0"]);
+
+        fs::write(root.join("lib.rs"), "pub fn version() -> u32 { 2 }\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "v2"]);
+        run_git(&["tag", "-a", "v1.0.0", "-m", "Release v1.0.0"]);
+
+        let config = LaunchConfig {
+            initial_target: None,
+            startup_error: None,
+            diff_options: DiffOptions::default(),
+            fold_enabled: true,
+            theme: ThemeKind::Dark,
+        };
+
+        cx.update(|cx| {
+            crate::assets::register_bundled_fonts(cx);
+            register_keybindings(cx);
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(config, window, cx));
+        let source = GitDiffSource::open(root).unwrap();
+        let refs = source.list_refs().unwrap();
+        let v01 = refs.iter().find(|r| r.name == "v0.1.0").unwrap().clone();
+        let v10 = refs.iter().find(|r| r.name == "v1.0.0").unwrap().clone();
+
+        view.update_in(cx, |view, window, cx| {
+            view.load_target_blocking_for_test(
+                ComparisonTarget::GitPending {
+                    repo_root: root.to_path_buf(),
+                    scope: PendingScope::AllPending,
+                    include_untracked: true,
+                },
+                cx,
+            );
+            assert_eq!(view.effective_repo_root(), Some(root.to_path_buf()));
+
+            // Open Refs tab, pick v0.1.0 (Base) then v1.0.0 (Target) via automatic slot advance.
+            view.picker_refs = refs.clone();
+            view.select_picker_tab(PickerTab::Refs, cx);
+            assert_eq!(view.picker_ref_active_slot, RefSlot::Base);
+            view.select_picker_ref(v01.clone(), cx);
+            assert_eq!(view.picker_ref_active_slot, RefSlot::Target);
+            view.select_picker_ref(v10.clone(), cx);
+            assert!(view.can_submit_picker_refs());
+
+            view.submit_picker_refs(window, cx);
+            assert_eq!(
+                view.target,
+                Some(ComparisonTarget::GitRange {
+                    repo_root: root.to_path_buf(),
+                    base_spec: "v0.1.0".into(),
+                    tip_spec: "v1.0.0".into(),
+                    semantics: RangeSemantics::TwoDot,
+                    view: RangeViewMode::Combined,
+                })
+            );
+
+            // Switching to a FilePair must still remember `last_repo_root` so Git tabs stay available.
+            let f1 = root.join("lib.rs");
+            view.load_target_blocking_for_test(
+                ComparisonTarget::FilePair {
+                    left: f1.clone(),
+                    right: f1,
+                },
+                cx,
+            );
+            assert_eq!(view.effective_repo_root(), Some(root.to_path_buf()));
+
+            // Stop the live filesystem watcher spawned by `set_target` so `TestAppContext` parks immediately.
+            view._watcher_task = None;
+            view._watcher = None;
         });
     }
 }

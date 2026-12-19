@@ -39,10 +39,11 @@ Engineers conducting code reviews locally face an awkward split between two cate
   - **Working Tree (Unstaged):** Index vs. working tree (optionally including untracked non-ignored files as newly added files).
   - **Staged (Index):** `HEAD` vs. Git index.
   - **All Pending Changes:** `HEAD` vs. working tree (including untracked non-ignored files).
-- **FR-2 (Git Single Commits & Contiguous Ranges):** In a Git repository, `diffed` must allow inspecting:
+- **FR-2 (Git Single Commits, Tags/Branches & Contiguous Ranges):** In a Git repository, `diffed` must allow inspecting:
   - Any single commit against its first parent (or empty tree for root commits).
   - Any contiguous commit range using standard Git revision semantics (`A..B` two-dot range diff and `A...B` three-dot merge-base diff).
-  - Interactive selection of a single commit or a contiguous span of commits from a repository commit list inside the UI. When selecting two endpoints interactively in the commit picker, the selected range must be **inclusive** of both endpoints (regardless of click order, and including root commits).
+  - Interactive selection of a single commit or a contiguous span of commits from a scrollable, filterable repository commit list inside the UI (annotated with tag/branch pills). When selecting two endpoints interactively in the commit picker, the selected range must be **inclusive** of both endpoints (regardless of click order, and including root commits).
+  - Interactive comparison of Git tags and branches (lightweight and annotated tags, local and remote branches, plus `HEAD`) via a Base → Target picker supporting explicit Two-Dot (`..`) and Three-Dot (`...`) range semantics.
 - **FR-3 (Combined Range vs. Commit-by-Commit Step-Through):**
   - *The "Why":* Reviewers inspecting a multi-commit branch often want the big picture first (net changes across the branch) and then need to walk individual commits to understand author intent or verify commit hygiene without stepping blindly.
   - *The "What":* When a contiguous multi-commit range is active, `diffed` must display the full commit list alongside `All Changes (Combined)` so the reviewer can switch directly between the combined range diff and any individual commit, or step forward/backward with boundary-aware previous/next controls (disabled at the first/last commit).

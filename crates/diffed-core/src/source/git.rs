@@ -9,7 +9,8 @@ use gix::status::index_worktree::RewriteSource;
 
 use crate::source::{
     ChangedFileEntry, CommitContext, CommitInfo, ComparisonTarget, DiffSnapshot, DiffSource,
-    FileContentPair, PendingScope, RangeSemantics, RangeViewMode, SideRef, TargetError,
+    FileContentPair, GitRefInfo, GitRefKind, PendingScope, RangeSemantics, RangeViewMode, SideRef,
+    TargetError,
 };
 use crate::types::{ChangeStatus, ContentDigest, FileIdentity, RelPath};
 
@@ -70,6 +71,138 @@ impl GitDiffSource {
             }
         }
         Ok(commits)
+    }
+
+    /// Lists `HEAD`, tags, local branches, and remote branches peeled to commits for the in-app picker (`FR-2`, `FR-6`).
+    ///
+    /// Strictly read-only (`NFR-4`). Ordered with `HEAD` first, followed by newest timestamp descending
+    /// (tagger date for annotated tags when present, otherwise committer/author date), tie-broken by name.
+    pub fn list_refs(&self) -> Result<Vec<GitRefInfo>, TargetError> {
+        let repo = self.repo.to_thread_local();
+        let mut refs = Vec::new();
+
+        if let Ok(head_id) = repo.head_id()
+            && let Ok(head_obj) = head_id.object()
+            && let Ok(commit) = head_obj.peel_to_commit()
+        {
+            let (subject, timestamp) = commit_subject_and_timestamp(&commit);
+            let id_full = commit.id.to_string();
+            let short_id = id_full.chars().take(8).collect();
+            refs.push(GitRefInfo {
+                name: "HEAD".to_string(),
+                full_name: "HEAD".to_string(),
+                kind: GitRefKind::Head,
+                target_commit_id: id_full,
+                short_id,
+                subject,
+                timestamp,
+                formatted_time: format_unix_timestamp(timestamp),
+                is_annotated: false,
+            });
+        }
+
+        let platform = repo
+            .references()
+            .map_err(|e| TargetError::Git(e.to_string()))?;
+        let iter = platform
+            .all()
+            .map_err(|e| TargetError::Git(e.to_string()))?;
+
+        for reference in iter {
+            let Ok(reference) = reference else {
+                continue;
+            };
+            let full_name = reference.name().as_bstr().to_str_lossy().into_owned();
+            let (kind, short_name) = if let Some(tag) = full_name.strip_prefix("refs/tags/") {
+                (GitRefKind::Tag, tag.to_string())
+            } else if let Some(branch) = full_name.strip_prefix("refs/heads/") {
+                (GitRefKind::LocalBranch, branch.to_string())
+            } else if let Some(remote) = full_name.strip_prefix("refs/remotes/") {
+                // Skip symbolic remote HEAD pointers (e.g. `origin/HEAD -> origin/main`).
+                if matches!(reference.target(), gix::refs::TargetRef::Symbolic(_))
+                    || remote.ends_with("/HEAD")
+                {
+                    continue;
+                }
+                (GitRefKind::RemoteBranch, remote.to_string())
+            } else {
+                continue;
+            };
+
+            // Inspect immediate ref target before peeling so annotated tag metadata is preserved
+            // without looking up the reference twice.
+            let mut is_annotated = false;
+            let mut tag_subject: Option<String> = None;
+            let mut tag_timestamp: Option<i64> = None;
+
+            if kind == GitRefKind::Tag
+                && let Some(raw_id) = reference.try_id()
+                && let Ok(raw_obj) = raw_id.object()
+                && raw_obj.kind == gix::object::Kind::Tag
+                && let Ok(tag_obj) = raw_obj.try_into_tag()
+            {
+                is_annotated = true;
+                if let Ok(tag_ref) = tag_obj.decode() {
+                    if let Ok(Some(tagger)) = tag_ref.tagger()
+                        && let Ok(time) = tagger.time()
+                    {
+                        tag_timestamp = Some(time.seconds);
+                    }
+                    let msg = tag_ref.message.to_str_lossy();
+                    let first_line = msg
+                        .lines()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty())
+                        .map(ToOwned::to_owned);
+                    tag_subject = first_line;
+                }
+            }
+
+            let Ok(direct_id) = reference.into_fully_peeled_id().or_else(|_| {
+                repo.rev_parse_single(full_name.as_str())
+                    .map_err(|e| e.to_string())
+            }) else {
+                continue;
+            };
+
+            let Ok(peeled_obj) = direct_id.object() else {
+                continue;
+            };
+            // Skip tags or refs that point to non-commit objects (e.g., blob or tree tags).
+            let Ok(commit) = peeled_obj.peel_to_commit() else {
+                continue;
+            };
+
+            let (commit_subject, commit_ts) = commit_subject_and_timestamp(&commit);
+            let timestamp = tag_timestamp.unwrap_or(commit_ts);
+            let subject = tag_subject.unwrap_or(commit_subject);
+            let id_full = commit.id.to_string();
+            let short_id = id_full.chars().take(8).collect();
+
+            refs.push(GitRefInfo {
+                name: short_name,
+                full_name,
+                kind,
+                target_commit_id: id_full,
+                short_id,
+                subject,
+                timestamp,
+                formatted_time: format_unix_timestamp(timestamp),
+                is_annotated,
+            });
+        }
+
+        refs.sort_by(|a, b| {
+            let a_head = a.kind == GitRefKind::Head;
+            let b_head = b.kind == GitRefKind::Head;
+            b_head
+                .cmp(&a_head)
+                .then_with(|| b.timestamp.cmp(&a.timestamp))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.full_name.cmp(&b.full_name))
+        });
+
+        Ok(refs)
     }
 }
 
@@ -1017,6 +1150,21 @@ fn resolve_commit<'a>(
         })
 }
 
+fn commit_subject_and_timestamp(commit: &gix::Commit<'_>) -> (String, i64) {
+    let message = commit
+        .message_raw()
+        .map(|m| m.to_str_lossy().into_owned())
+        .unwrap_or_default();
+    let subject = message.lines().next().unwrap_or("").trim().to_string();
+    let timestamp = commit
+        .committer()
+        .ok()
+        .map(|s| s.seconds())
+        .or_else(|| commit.author().ok().map(|s| s.seconds()))
+        .unwrap_or(0);
+    (subject, timestamp)
+}
+
 fn commit_to_info(commit: &gix::Commit<'_>) -> CommitInfo {
     let id_full = commit.id.to_string();
     let short_id = id_full.chars().take(8).collect();
@@ -1316,5 +1464,128 @@ mod tests {
         let ctx = inclusive_from_root.commit_context.unwrap();
         assert_eq!(ctx.range_commits.len(), 2);
         assert_eq!(inclusive_from_root.entries.len(), 2);
+    }
+
+    #[test]
+    fn list_refs_handles_tags_branches_remotes_and_is_strictly_read_only() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+
+        let run_git_at = |args: &[&str], date: &str| {
+            let out = Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date)
+                .output()
+                .expect("git command should run");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git_at(&["init", "-b", "main"], "2026-01-01T10:00:00Z");
+        fs::write(root.join("app.rs"), "fn v1() {}\n").unwrap();
+        run_git_at(&["add", "."], "2026-01-01T10:00:00Z");
+        run_git_at(&["commit", "-m", "init v1"], "2026-01-01T10:00:00Z");
+        // Lightweight tag
+        run_git_at(&["tag", "v0.1.0"], "2026-01-01T10:00:00Z");
+
+        // Tag pointing directly to a blob (non-commit object) should be skipped safely.
+        let blob_hash = String::from_utf8(
+            Command::new("git")
+                .current_dir(root)
+                .args(["rev-parse", "HEAD:app.rs"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        run_git_at(&["tag", "blob-tag", blob_hash.trim()], "2026-01-02T10:00:00Z");
+
+        fs::write(root.join("app.rs"), "fn v2() {}\n").unwrap();
+        run_git_at(&["add", "."], "2026-02-01T10:00:00Z");
+        run_git_at(&["commit", "-m", "release v2"], "2026-02-01T10:00:00Z");
+        // Annotated tag with a newer tagger date and custom message
+        run_git_at(
+            &["tag", "-a", "v1.0.0", "-m", "Release 1.0.0\n\nFull changelog"],
+            "2026-03-01T12:00:00Z",
+        );
+
+        // Local feature branch + simulated remote branch + symbolic remote HEAD
+        run_git_at(&["branch", "feature/ui"], "2026-02-01T10:00:00Z");
+        run_git_at(
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+            "2026-02-01T10:00:00Z",
+        );
+        run_git_at(
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/main",
+            ],
+            "2026-02-01T10:00:00Z",
+        );
+
+        let before = snapshot_tree_digests(root);
+        let source = GitDiffSource::open(root).unwrap();
+        let refs = source.list_refs().unwrap();
+
+        // HEAD is always pinned first.
+        assert_eq!(refs[0].kind, GitRefKind::Head);
+        assert_eq!(refs[0].name, "HEAD");
+
+        // Annotated tag v1.0.0 has the newest timestamp (2026-03-01) so it comes right after HEAD.
+        assert_eq!(refs[1].kind, GitRefKind::Tag);
+        assert_eq!(refs[1].name, "v1.0.0");
+        assert!(refs[1].is_annotated);
+        assert_eq!(refs[1].subject, "Release 1.0.0");
+
+        // Lightweight tag v0.1.0 is present and non-annotated.
+        let v01 = refs.iter().find(|r| r.name == "v0.1.0").unwrap();
+        assert_eq!(v01.kind, GitRefKind::Tag);
+        assert!(!v01.is_annotated);
+        assert_eq!(v01.subject, "init v1");
+
+        // Non-commit blob tag was skipped cleanly.
+        assert!(!refs.iter().any(|r| r.name == "blob-tag"));
+
+        // Local branches present.
+        assert!(refs.iter().any(|r| r.kind == GitRefKind::LocalBranch && r.name == "main"));
+        assert!(
+            refs.iter()
+                .any(|r| r.kind == GitRefKind::LocalBranch && r.name == "feature/ui")
+        );
+
+        // Remote branch present, symbolic origin/HEAD skipped.
+        assert!(
+            refs.iter()
+                .any(|r| r.kind == GitRefKind::RemoteBranch && r.name == "origin/main")
+        );
+        assert!(!refs.iter().any(|r| r.name == "origin/HEAD"));
+
+        // Tag-to-tag range diff (`v0.1.0..v1.0.0`) works cleanly.
+        let tag_diff = source
+            .build_snapshot(&ComparisonTarget::GitRange {
+                repo_root: root.to_path_buf(),
+                base_spec: "v0.1.0".to_string(),
+                tip_spec: "v1.0.0".to_string(),
+                semantics: RangeSemantics::TwoDot,
+                view: RangeViewMode::Combined,
+            })
+            .unwrap();
+        assert_eq!(tag_diff.entries.len(), 1);
+        assert_eq!(tag_diff.entries[0].path.as_str(), "app.rs");
+
+        // Core Invariant 1: strictly read-only.
+        let after = snapshot_tree_digests(root);
+        assert_eq!(before, after, "list_refs must never mutate repository or .git");
     }
 }

@@ -87,7 +87,7 @@ All four v1 comparison modes (`FR-1`–`FR-5`) produce the same canonical `DiffS
 
 - `gix::Repository` is `!Sync`, so the coordinator holds a shared `gix::ThreadSafeRepository` and calls `.to_thread_local()` on background worker threads.
 - **Zero Mutation Enforcement:** `GitProvider` only invokes read-only object database, index-read, tree-diff, rev-parse, and status queries; it never writes lockfiles (`.git/index.lock`), refs, or objects.
-- **Range Commit Enumeration & Inclusive Picker Ranges (`FR-2`, `FR-3`):** When a `GitRange` opens, `GitProvider` resolves the boundary commits (computing the merge-base for `A...B` three-dot ranges) and collects the ordered commit sequence once. Interactive multi-commit selection in the target picker produces an **inclusive** range (`older^..newer`, order-independent); `resolve_optional_range_base` maps `<root>^` on a parentless root commit to `None` (empty tree) so inclusive ranges starting at the initial commit work seamlessly. Toggling between `Combined` and `CommitStep(k)` switches the active tree-pair lookup without re-walking history.
+- **Range Commit Enumeration, Ref Discovery & Inclusive Picker Ranges (`FR-2`, `FR-3`):** When a `GitRange` opens, `GitProvider` resolves the boundary commits (computing the merge-base for `A...B` three-dot ranges) and collects the ordered commit sequence once. Interactive multi-commit selection in the target picker produces an **inclusive** range (`older^..newer`, order-independent); `resolve_optional_range_base` maps `<root>^` on a parentless root commit to `None` (empty tree) so inclusive ranges starting at the initial commit work seamlessly. `GitDiffSource::list_refs()` enumerates `HEAD`, lightweight and annotated tags (preserving annotated tag summaries and tagger timestamps while skipping non-commit tags), local branches, and non-symbolic remote branches strictly read-only, sorted with `HEAD` first followed by newest date descending. Toggling between `Combined` and `CommitStep(k)` switches the active tree-pair lookup without re-walking history.
 
 ### 2-Way Directory Comparison (`FR-5`)
 
@@ -205,8 +205,9 @@ sequenceDiagram
 ### Implemented View Hierarchy (Raw GPUI)
 
 - **`WorkspaceView` (Root Entity):** Owns active `ComparisonTarget`, `DiffSnapshot`, `ReviewState`, runtime preferences, generation tokens, and global keyboard action bindings (`cmd-*` on macOS, `ctrl-*` on Linux/Windows).
-- **Unified Header Bar (`38 px`):** Merges brand wordmark, clickable target breadcrumb (`Ctrl/Cmd+P`), conditional `GitPending` scope switch (`All | Unstaged | Staged`), flexible drag area (active `WindowControlArea::Drag` under Wayland CSD), review progress summary, `Find`, `View ▾` settings popover (Whitespace, Folding, Identical files, Theme, Reload), and Wayland CSD min/max/close controls.
-- **Two-Section Left Sidebar (`300 px`):**
+- **Unified Header Bar (`38 px`):** Calm top chrome combining brand icon/wordmark, flexible drag area (active `WindowControlArea::Drag` under Wayland CSD), review progress summary, `Find`, `View ▾` settings popover (Whitespace, Folding, Identical files, Theme, Reload), and Wayland CSD min/max/close controls.
+- **Left Sidebar (`300 px`):**
+  - **Target selector section (top-left of window content):** Displays the active target trigger (`Ctrl/Cmd+P`) plus the conditional `GitPending` scope switch (`All | Unstaged | Staged`) directly underneath without consuming vertical diff canvas height. In single-file `FilePair` mode (where the sidebar is hidden), a compact target selector trigger sits on the left of the diff pane header.
   - **`COMMITS` section** (in `GitRange` / `GitCommit` modes): displays `All Changes (Combined)` plus every commit in the range with boundary-aware `‹`/`›` steppers and compact active-commit metadata (with expandable `Notes` body).
   - **`FILES` section:** displays `FILES (N)`, `Tree`/`Flat` toggle, `Hide ✓` toggle, path filter input (`Ctrl/Cmd+L`), and a virtualized `uniform_list` powered by `diffed_core::tree::build_file_tree`:
     - Collapses single-child folder chains (`a/b/c`), expands/collapses directories on click (auto-expanding while filtering or when navigating to a file in a collapsed folder), sorts directories before files, and keeps `[`/`]` and `Mark Reviewed →` auto-advance aligned with visual tree order.
@@ -223,7 +224,11 @@ sequenceDiagram
   - Renders a fixed two-column **Before / After** split with a 32 px metadata & viewport control toolbar (format, dimension delta, byte delta, synced zoom `−`/`+`/`1:1`/`Fit`, and `Check`/`Dark`/`Light` backdrop toggle) plus 26 px colorblind-safe side headers (`- Before` / `+ After`).
   - Uses a clipped GPUI `canvas` backed by `diffed_core::ImageViewportState` so Fit mode computes one shared proportional scale (`min(avail_w / max_w, avail_h / max_h, 1.0)`), zoom/pan stay locked in sync across both panes (drag-to-pan, scroll-to-pan, `Ctrl/Cmd+Scroll` zoom, double-click Fit↔100%), and transparency backdrops paint strictly inside each image's framed bounds.
   - Preserves zoom, pan, and SVG `Image`/`Source` mode across live auto-reloads of the same file while resetting zoom/pan (and SVG view mode) on file switch and preserving the session's backdrop choice.
-- **`TargetPickerModal` (`Ctrl/Cmd+P`):** Keyboard-navigable overlay to switch pending scopes, enter arbitrary rev/range specs or 2-way file/directory paths, or pick single commits / **inclusive** multi-commit ranges (`older^..newer`) from recent history (`FR-2`, `FR-6`).
+- **`TargetPickerModal` (`Ctrl/Cmd+P`):** Centered tabbed overlay backed by cached `last_repo_root` (so switching to a 2-way file/directory comparison never hides Git tabs):
+  - **Pinned Pending strip** (when in a Git repo) with highlighted `All Pending | Unstaged | Staged` quick-switch pills.
+  - **`Commits` tab:** Filterable virtualized `uniform_list` of up to 150 recent commits decorated with inline tag/branch badges, supporting single-commit selection and Shift-click **inclusive** multi-commit ranges (`older^..newer`).
+  - **`Tags & Branches` tab:** Base → Target slot builder (`[Base]` `[.. | ...]` `[Target (default HEAD)]` `[⇄]` `[Compare]`) with explicit Two-Dot default, automatic canonical ref disambiguation on name collisions, search filter, and `All | Tags | Local | Remote` scope pills over a virtualized date-sorted ref list.
+  - **Shared manual `Rev / Range` bar** on Git tabs for arbitrary Git specs (`HEAD~3..HEAD`, `v1.0..v2.0`, `main...HEAD`, SHAs) plus a dedicated **`Files & Folders`** tab with Left/Right path inputs and side swap (`FR-2`, `FR-6`).
 
 ### Window Decorations & Linux/Wayland CSD Chrome (`crates/diffed/src/window_chrome.rs`)
 
