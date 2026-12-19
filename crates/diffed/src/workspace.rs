@@ -564,6 +564,10 @@ impl WorkspaceView {
 
         self.snapshot = Some(snapshot);
 
+        if !still_exists {
+            self.scroll_selected_file_into_view();
+        }
+
         // Reload active file diff if selection changed or its content digest changed.
         if let Some(entry) = self.selected_entry().cloned() {
             let unchanged = preserve_scroll
@@ -843,6 +847,61 @@ impl WorkspaceView {
         None
     }
 
+    /// Builds the exact `(filtered_entries, visible_rows)` rendered by the sidebar's `uniform_list`,
+    /// guaranteeing navigation scroll indices always match the rendered row indices 1:1.
+    fn build_sidebar_rows(&self) -> (Vec<&ChangedFileEntry>, Vec<FileTreeRow>) {
+        let filtered_refs = self.filtered_entries();
+        let force_expand = !self.file_filter.is_empty();
+        let tree_rows = if self.file_tree_mode {
+            build_file_tree(
+                &filtered_refs,
+                &self.review_state,
+                &self.collapsed_dirs,
+                force_expand,
+            )
+        } else {
+            filtered_refs
+                .iter()
+                .enumerate()
+                .map(|(entry_index, entry)| {
+                    let label = match &entry.old_path {
+                        Some(old) => format!("{} → {}", old.file_name(), entry.path),
+                        None => entry.path.as_str().to_string(),
+                    };
+                    FileTreeRow::File {
+                        entry_index,
+                        label,
+                        origin_hint: None,
+                        depth: 0,
+                    }
+                })
+                .collect()
+        };
+        (filtered_refs, tree_rows)
+    }
+
+    /// Returns the exact 0-based row index of `target_id` inside the sidebar's `uniform_list`
+    /// (accounting for interleaved directory header rows in Tree mode, filtering, and hide-reviewed).
+    fn sidebar_row_index_for_file(&self, target_id: &FileIdentity) -> Option<usize> {
+        let (filtered_refs, tree_rows) = self.build_sidebar_rows();
+        tree_rows.iter().position(|row| match row {
+            FileTreeRow::File { entry_index, .. } => filtered_refs
+                .get(*entry_index)
+                .is_some_and(|e| &e.id == target_id),
+            FileTreeRow::Dir { .. } => false,
+        })
+    }
+
+    /// Scrolls the sidebar file list so the currently selected file is guaranteed to stay visible.
+    fn scroll_selected_file_into_view(&self) {
+        if let Some(id) = self.selected_file_id.as_ref()
+            && let Some(row_ix) = self.sidebar_row_index_for_file(id)
+        {
+            self.file_list_scroll
+                .scroll_to_item(row_ix, ScrollStrategy::Center);
+        }
+    }
+
     fn select_file(&mut self, id: FileIdentity, cx: &mut Context<Self>) {
         if self.selected_file_id.as_ref() == Some(&id) {
             return;
@@ -877,8 +936,8 @@ impl WorkspaceView {
         let len = entries.len() as isize;
         let next = ((cur as isize + delta).rem_euclid(len)) as usize;
         self.select_file(entries[next].clone(), cx);
-        self.file_list_scroll
-            .scroll_to_item(next, ScrollStrategy::Center);
+        self.scroll_selected_file_into_view();
+        cx.notify();
     }
 
     fn jump_hunk(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -963,11 +1022,10 @@ impl WorkspaceView {
             .toggle_reviewed(entry.id.clone(), entry.digest);
 
         if next_status == FileReviewStatus::Reviewed
-            && let Some((ix, next_id)) = self.next_unreviewed_file_after(&entry.id)
+            && let Some((_ix, next_id)) = self.next_unreviewed_file_after(&entry.id)
         {
             self.select_file(next_id, cx);
-            self.file_list_scroll
-                .scroll_to_item(ix, ScrollStrategy::Center);
+            self.scroll_selected_file_into_view();
             return;
         }
         cx.notify();
@@ -2752,34 +2810,8 @@ impl WorkspaceView {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
-        let filtered_refs = self.filtered_entries();
+        let (filtered_refs, tree_rows) = self.build_sidebar_rows();
         let count = filtered_refs.len();
-        let force_expand = !self.file_filter.is_empty();
-        let tree_rows: Vec<FileTreeRow> = if self.file_tree_mode {
-            build_file_tree(
-                &filtered_refs,
-                &self.review_state,
-                &self.collapsed_dirs,
-                force_expand,
-            )
-        } else {
-            filtered_refs
-                .iter()
-                .enumerate()
-                .map(|(entry_index, entry)| {
-                    let label = match &entry.old_path {
-                        Some(old) => format!("{} → {}", old.file_name(), entry.path),
-                        None => entry.path.as_str().to_string(),
-                    };
-                    FileTreeRow::File {
-                        entry_index,
-                        label,
-                        origin_hint: None,
-                        depth: 0,
-                    }
-                })
-                .collect()
-        };
         let filtered: Vec<ChangedFileEntry> = filtered_refs.into_iter().cloned().collect();
         let visible_row_count = tree_rows.len();
 
@@ -2848,6 +2880,7 @@ impl WorkspaceView {
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
                                                     this.file_tree_mode = !this.file_tree_mode;
+                                                    this.scroll_selected_file_into_view();
                                                     cx.notify();
                                                 }),
                                             )
@@ -2880,6 +2913,7 @@ impl WorkspaceView {
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
                                                     this.hide_reviewed = !this.hide_reviewed;
+                                                    this.scroll_selected_file_into_view();
                                                     cx.notify();
                                                 }),
                                             )
@@ -2921,7 +2955,7 @@ impl WorkspaceView {
             )
             // Virtualized directory tree / flat file list (uniform 26 px row height)
             .child(
-                div().flex_1().w_full().overflow_hidden().child(
+                div().flex_1().min_h_0().w_full().overflow_hidden().child(
                     uniform_list(
                         "changed-files-list",
                         visible_row_count,
@@ -7316,6 +7350,78 @@ mod tests {
             // Stop the live filesystem watcher spawned by `set_target` so `TestAppContext` parks immediately.
             view._watcher_task = None;
             view._watcher = None;
+        });
+    }
+
+    #[gpui::test]
+    fn headless_gpui_sidebar_row_index_accounts_for_dir_headers_and_collapsed_reveal(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+
+        for (rel, left, right) in [
+            ("alpha/one.rs", "a1\n", "a1_new\n"),
+            ("beta/two.rs", "b1\n", "b1_new\n"),
+            ("gamma/three.rs", "c1\n", "c1_new\n"),
+            ("root.rs", "r1\n", "r1_new\n"),
+        ] {
+            let pa = dir_a.path().join(rel);
+            let pb = dir_b.path().join(rel);
+            if let Some(parent) = pa.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            if let Some(parent) = pb.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(pa, left).unwrap();
+            fs::write(pb, right).unwrap();
+        }
+
+        let target = ComparisonTarget::DirPair {
+            left: dir_a.path().to_path_buf(),
+            right: dir_b.path().to_path_buf(),
+            show_identical: false,
+        };
+        let config = LaunchConfig {
+            initial_target: None,
+            startup_error: None,
+            diff_options: DiffOptions::default(),
+            fold_enabled: true,
+            theme: ThemeKind::Dark,
+        };
+
+        cx.update(|cx| {
+            crate::assets::register_bundled_fonts(cx);
+            register_keybindings(cx);
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(config, window, cx));
+        view.update(cx, |view, cx| {
+            view.load_target_blocking_for_test(target, cx);
+
+            // Tree mode rows:
+            // 0: Dir("alpha"), 1: File("alpha/one.rs"),
+            // 2: Dir("beta"),  3: File("beta/two.rs"),
+            // 4: Dir("gamma"), 5: File("gamma/three.rs"),
+            // 6: File("root.rs")
+            let root_id = FileIdentity::new(RelPath::new("root.rs"));
+            let gamma_id = FileIdentity::new(RelPath::new("gamma/three.rs"));
+            assert_eq!(view.sidebar_row_index_for_file(&gamma_id), Some(5));
+            assert_eq!(view.sidebar_row_index_for_file(&root_id), Some(6));
+
+            // Collapse `gamma`, step from `beta/two.rs` forward -> auto-reveals `gamma`
+            // and resolves the exact expanded tree row index (5), not the file-only index (2).
+            view.select_file(FileIdentity::new(RelPath::new("beta/two.rs")), cx);
+            view.collapsed_dirs.insert("gamma".to_string());
+            view.step_file(1, cx);
+            assert_eq!(view.selected_file_id.as_ref(), Some(&gamma_id));
+            assert!(!view.collapsed_dirs.contains("gamma"));
+            assert_eq!(view.sidebar_row_index_for_file(&gamma_id), Some(5));
+
+            // In Flat mode, no directory headers exist so `root.rs` sits at row 3.
+            view.file_tree_mode = false;
+            assert_eq!(view.sidebar_row_index_for_file(&root_id), Some(3));
         });
     }
 }
