@@ -227,7 +227,13 @@ sequenceDiagram
 
 ### Window Decorations & Linux/Wayland CSD Chrome (`crates/diffed/src/window_chrome.rs`)
 
-- At window creation, `main_window_options` requests `WindowDecorations::Server` with `is_resizable: true`, `is_minimizable: true`, `is_movable: true`, `app_id: Some("diffed")`, and `TitlebarOptions { title, appears_transparent: false, .. }`.
+- At window creation, `main_window_options` requests `WindowDecorations::Server` with `is_resizable: true`, `is_minimizable: true`, `is_movable: true`, `app_id: Some("com.soccasys.diffed")`, `icon: window_icon_rgba()`, and `TitlebarOptions { title, appears_transparent: false, .. }`.
+- Startup sets the canonical app identity (`cx.set_app_identity("com.soccasys.diffed", "Diffed")`) and applies the embedded macOS Dock icon (`apply_macos_dock_icon`) so bare CLI / `cargo run` launches display the app icon outside a `.app` bundle.
+- Cross-platform icon packaging (`crates/diffed/src/icon.rs`, `crates/diffed/build.rs`, `crates/diffed/assets/icons/`, `assets/linux/`, `assets/macos/`):
+  - **Linux:** `WindowOptions::icon` sets X11 `_NET_WM_ICON`; Wayland/X11 launchers match `app_id = "com.soccasys.diffed"` against `com.soccasys.diffed.desktop` and hicolor PNGs installed via `assets/linux/install-linux.sh`.
+  - **Windows:** `crates/diffed/build.rs` embeds `diffed.ico` (resource ID `1` via `embed-resource`) directly into `diffed.exe`.
+  - **macOS:** Release packaging wraps `diffed` inside `Diffed.app` with `diffed.icns` and `Info.plist`, while `apply_macos_dock_icon` covers direct CLI invocations.
+  - **In-App:** `titlebar_icon_image()` renders an 18×18 brand badge alongside the `diffed` wordmark in the unified header bar.
 - When the OS or Wayland compositor grants server-side decorations (`Decorations::Server`, e.g., X11, KDE Plasma Wayland, Sway, macOS, Windows), native title bar controls are used and kept in sync via `window.set_window_title(...)`.
 - When running under a Wayland compositor without `xdg-decoration` support (such as GNOME/Mutter), GPUI reports `Decorations::Client { tiling }`. `window_chrome.rs` integrates directly into the **Unified Header Bar**:
   - `render_header_drag_spacer` turns the flexible header gap into `WindowControlArea::Drag` (left-click `start_window_move`, double-click `zoom_window`, right-click `show_window_menu`).

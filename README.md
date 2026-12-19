@@ -42,9 +42,14 @@ cargo build --release -p diffed -j 1
 # Or install `diffed` directly onto your PATH (~/.cargo/bin/diffed)
 cargo install --path crates/diffed -j 1
 
+# Optional (Linux): install desktop entry & hicolor icons for Wayland/X11 docks and app launchers
+./assets/linux/install-linux.sh
+
 # Run on pending changes in the current Git repository
 cargo run -p diffed -j 1
 ```
+
+On macOS release archives, drag `Diffed.app` into `/Applications` (a `diffed` CLI symlink to `Diffed.app/Contents/MacOS/diffed` is also included). On Windows, the Diffed application icon is embedded directly into `diffed.exe`.
 
 ### Run Tests & Lint
 
@@ -127,6 +132,10 @@ git difftool --extcmd="diffed"
 ```text
 diffed/
 ├── Cargo.toml                     # Workspace manifest (edition 2024)
+├── .github/workflows/             # CI (test + clippy) & cross-platform Release workflows
+├── assets/
+│   ├── linux/                     # Freedesktop com.soccasys.diffed.desktop & install-linux.sh
+│   └── macos/                     # Diffed.app Info.plist template
 ├── crates/
 │   ├── diffed-core/               # Headless Rust core (zero GPUI deps)
 │   │   └── src/
@@ -141,11 +150,15 @@ diffed/
 │   │       ├── watcher.rs         # Debounced notify watcher (.gitignore-aware)
 │   │       └── source/            # Unified DiffSource (gix Git + 2-way FS)
 │   └── diffed/                    # Raw GPUI desktop application
-│       ├── assets/fonts/          # Bundled Liberation Mono Regular & Bold
+│       ├── build.rs               # Embeds Windows icon resource (ID 1) on Windows targets
+│       ├── assets/
+│       │   ├── fonts/             # Bundled Liberation Mono Regular & Bold
+│       │   └── icons/             # Cross-platform app icons (PNGs, multi-size .ico + .rc, .icns)
 │       └── src/
-│           ├── main.rs            # Entrypoint & GPUI application bootstrap
+│           ├── main.rs            # Entrypoint, app identity/icon & GPUI bootstrap
 │           ├── cli.rs             # clap CLI & target resolution
 │           ├── assets.rs          # Embedded AssetSource & font registration
+│           ├── icon.rs            # Embedded app icon loader (X11, macOS Dock, header badge)
 │           ├── image_view.rs      # Off-thread GPUI image/SVG decoding & side-by-side canvas
 │           ├── theme.rs           # Colorblind-safe Dark & Light themes
 │           ├── window_chrome.rs   # Server/Client decorations & Wayland CSD chrome

@@ -24,11 +24,12 @@ use gpui::{
     HighlightStyle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Render,
     ScrollDelta, ScrollEvent, ScrollStrategy, SharedString, Styled as _, StyledText,
-    UniformListScrollHandle, Window, actions, canvas, div, fill, point, px, size, uniform_list,
+    UniformListScrollHandle, Window, actions, canvas, div, fill, img, point, px, size, uniform_list,
 };
 
 use crate::assets::MONO_FONT_FAMILY;
 use crate::cli::LaunchConfig;
+use crate::icon::titlebar_icon_image;
 use crate::image_view::{
     DecodedImagePair, DecodedImageSide, decode_image_diff, format_image_diff_summary,
     format_side_meta, format_zoom_label, render_image_canvas,
@@ -1568,7 +1569,7 @@ impl WorkspaceView {
             .border_b_1()
             .border_color(t.border)
             .child(
-                // Left: wordmark + target selector + optional pending scope segment
+                // Left: brand icon + wordmark + target selector + optional pending scope segment
                 div()
                     .flex()
                     .flex_row()
@@ -1576,10 +1577,20 @@ impl WorkspaceView {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(t.accent)
-                            .child("diffed"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when_some(titlebar_icon_image(), |el, icon| {
+                                el.child(img(icon).size(px(18.0)))
+                            })
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.accent)
+                                    .child("diffed"),
+                            ),
                     )
                     .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
                     .child(

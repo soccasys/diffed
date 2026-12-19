@@ -73,10 +73,32 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME:-dev}"
+          VERSION="${TAG#v}"
+          if [[ "${VERSION}" == "dev" ]]; then
+            VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
           PKG="diffed-${TAG}-${{ matrix.target }}"
           STAGE="dist/${PKG}"
           mkdir -p "${STAGE}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${STAGE}/"
+          if [[ "${RUNNER_OS}" == "macOS" ]]; then
+            APP="${STAGE}/Diffed.app"
+            mkdir -p "${APP}/Contents/MacOS" "${APP}/Contents/Resources"
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${APP}/Contents/MacOS/diffed"
+            cp crates/diffed/assets/icons/diffed.icns "${APP}/Contents/Resources/diffed.icns"
+            sed "s|@VERSION@|${VERSION}|g" assets/macos/Info.plist > "${APP}/Contents/Info.plist"
+            ln -s Diffed.app/Contents/MacOS/diffed "${STAGE}/diffed"
+          else
+            cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${STAGE}/"
+            mkdir -p "${STAGE}/assets/icons" "${STAGE}/assets/linux"
+            cp crates/diffed/assets/icons/diffed-48.png \
+               crates/diffed/assets/icons/diffed-128.png \
+               crates/diffed/assets/icons/diffed-256.png \
+               crates/diffed/assets/icons/diffed-512.png \
+               "${STAGE}/assets/icons/"
+            cp assets/linux/com.soccasys.diffed.desktop "${STAGE}/assets/linux/"
+            cp assets/linux/install-linux.sh "${STAGE}/install-linux.sh"
+            chmod +x "${STAGE}/install-linux.sh"
+          fi
           cp README.md LICENSE THIRD_PARTY_LICENSES.md "${STAGE}/"
           cp -r LICENSES "${STAGE}/"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"

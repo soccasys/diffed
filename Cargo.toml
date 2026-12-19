@@ -32,10 +32,12 @@ gix = { version = "0.91", default-features = false, features = [
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["wayland", "x11", "font-kit"] }
 ignore = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
 imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico", "pnm"] }
 imara-diff = "0.2"
 notify = "9.0"
 proptest = "1.12"
+smallvec = "1.13"
 syntect = { version = "5.3", default-features = false, features = ["default-fancy"] }
 tempfile = "3.27"
 thiserror = "2.0"

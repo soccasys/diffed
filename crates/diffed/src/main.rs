@@ -3,6 +3,7 @@ use gpui::{App, AppContext as _, QuitMode};
 
 use diffed::assets::{DiffedAssets, register_bundled_fonts};
 use diffed::cli::{CliArgs, LaunchConfig};
+use diffed::icon::{APP_ID, APP_NAME, apply_macos_dock_icon};
 use diffed::window_chrome::main_window_options;
 use diffed::workspace::{WorkspaceView, register_keybindings};
 
@@ -21,6 +22,8 @@ fn main() {
         .with_quit_mode(QuitMode::LastWindowClosed)
         .with_assets(DiffedAssets)
         .run(move |cx: &mut App| {
+            cx.set_app_identity(APP_ID, APP_NAME);
+            apply_macos_dock_icon();
             register_bundled_fonts(cx);
             register_keybindings(cx);
 

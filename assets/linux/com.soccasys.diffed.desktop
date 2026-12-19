@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Diffed
+GenericName=Visual Diff & Code Review
+Comment=A native, strictly read-only graphical diff and local Git code review application
+Exec=diffed %F
+Icon=com.soccasys.diffed
+Terminal=false
+Categories=Development;RevisionControl;Utility;
+Keywords=diff;git;difftool;code;review;compare;image;
+StartupNotify=true
+StartupWMClass=com.soccasys.diffed

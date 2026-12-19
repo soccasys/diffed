@@ -5,6 +5,7 @@ use gpui::{
     WindowControlArea, WindowDecorations, WindowKind, WindowOptions, div, px, size,
 };
 
+use crate::icon::{APP_ID, window_icon_rgba};
 use crate::theme::UiTheme;
 
 /// Builds [`WindowOptions`] requesting native server-side decorations where supported
@@ -25,7 +26,8 @@ pub fn main_window_options(title: &str, cx: &App) -> WindowOptions {
         is_movable: true,
         is_resizable: true,
         is_minimizable: true,
-        app_id: Some("diffed".to_string()),
+        app_id: Some(APP_ID.to_string()),
+        icon: window_icon_rgba(),
         window_min_size: Some(size(px(720.0), px(480.0))),
         // Request Server decorations; on Wayland compositors without xdg-decoration
         // (e.g. GNOME/Mutter), GPUI keeps `Decorations::Client` and our unified header

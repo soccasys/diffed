@@ -15,6 +15,16 @@ clap.workspace = true
 diffed-core = { path = "../diffed-core" }
 gpui.workspace = true
 gpui_platform.workspace = true
+image.workspace = true
+smallvec.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSApplication", "NSImage"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "alloc"] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
