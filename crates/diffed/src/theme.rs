@@ -31,6 +31,10 @@ pub struct UiTheme {
     pub row_modified_right_bg: Rgba,
     pub row_filler_bg: Rgba,
 
+    // Torn-paper fold separator
+    pub fold_bg: Rgba,
+    pub fold_edge: Rgba,
+
     // Stronger intraline tints
     pub intra_added_bg: Rgba,
     pub intra_deleted_bg: Rgba,
@@ -89,6 +93,9 @@ impl UiTheme {
             row_modified_right_bg: rgba(0x22c55e1c),
             row_filler_bg: rgb(0x111419),
 
+            fold_bg: rgb(0x222938),
+            fold_edge: rgb(0x3f4c68),
+
             intra_added_bg: rgba(0x22c55e55),
             intra_deleted_bg: rgba(0xef444458),
 
@@ -137,6 +144,9 @@ impl UiTheme {
             row_modified_right_bg: rgba(0x16a34a18),
             row_filler_bg: rgb(0xeef1f6),
 
+            fold_bg: rgb(0xe2e8f3),
+            fold_edge: rgb(0xb0bdd4),
+
             intra_added_bg: rgba(0x16a34a4d),
             intra_deleted_bg: rgba(0xdc26264d),
 
@@ -169,12 +179,24 @@ impl UiTheme {
     }
 }
 
-pub fn syntax_rgb_to_hsla(c: RgbColor) -> Hsla {
-    Rgba {
-        r: f32::from(c.r) / 255.0,
-        g: f32::from(c.g) / 255.0,
-        b: f32::from(c.b) / 255.0,
-        a: 1.0,
-    }
-    .into()
+/// Syntax color intensity mode so diff highlights remain the primary visual signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SyntaxIntensity {
+    /// Toned-down syntax tint blended toward base text (default: keeps diff highlights dominant).
+    #[default]
+    Muted,
+    /// Full `syntect` palette saturation.
+    Full,
+    /// Monochrome diff-first text (no syntax coloring).
+    Off,
+}
+
+/// Blends a `syntect` RGB foreground color toward the theme's base text color by `strength`
+/// (`0.0` = pure base text, `1.0` = raw `syntect` color).
+pub fn blend_syntax_color(c: RgbColor, base: Rgba, strength: f32) -> Hsla {
+    let s = strength.clamp(0.0, 1.0);
+    let r = (f32::from(c.r) / 255.0) * s + base.r * (1.0 - s);
+    let g = (f32::from(c.g) / 255.0) * s + base.g * (1.0 - s);
+    let b = (f32::from(c.b) / 255.0) * s + base.b * (1.0 - s);
+    Rgba { r, g, b, a: 1.0 }.into()
 }

@@ -549,7 +549,66 @@ pub fn compute_intraline_spans(left: &str, right: &str) -> (Vec<ByteSpan>, Vec<B
         }
     }
 
+    let left_spans = bridge_intraline_gaps(left, left_spans);
+    let right_spans = bridge_intraline_gaps(right, right_spans);
+
+    // If two paired lines are almost completely unrelated rewrites (e.g. >75% of
+    // non-whitespace bytes changed on both sides across multiple fragmented spans),
+    // suppress noisy intraline confetti and let the uniform row tint speak cleanly.
+    if is_unrelated_rewrite(left, &left_spans) && is_unrelated_rewrite(right, &right_spans) {
+        return (Vec::new(), Vec::new());
+    }
+
     (left_spans, right_spans)
+}
+
+/// Bridges trivial unchanged gaps (pure whitespace, or short <= 3-byte punctuation/space
+/// connectors) between adjacent intraline spans so multi-word edits highlight as clean
+/// continuous blocks rather than disconnected word-by-word confetti.
+fn bridge_intraline_gaps(line: &str, spans: Vec<ByteSpan>) -> Vec<ByteSpan> {
+    if spans.len() <= 1 {
+        return spans;
+    }
+    let mut merged: Vec<ByteSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(prev) = merged.last_mut()
+            && prev.end <= span.start
+            && line.is_char_boundary(prev.end)
+            && line.is_char_boundary(span.start)
+        {
+            let gap = &line[prev.end..span.start];
+            let is_trivial_gap = gap.chars().all(char::is_whitespace)
+                || (gap.len() <= 3 && !gap.chars().any(char::is_alphanumeric));
+            if is_trivial_gap {
+                prev.end = span.end;
+                continue;
+            }
+        }
+        merged.push(span);
+    }
+    merged
+}
+
+/// Returns true when a line's intraline spans cover almost all non-whitespace content (>= 75%),
+/// indicating a full-line replacement where intraline boxes add visual noise rather than clarity.
+fn is_unrelated_rewrite(line: &str, spans: &[ByteSpan]) -> bool {
+    if spans.is_empty() {
+        return false;
+    }
+    let total_non_ws = line.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+    if total_non_ws < 12 {
+        return false;
+    }
+    let changed_non_ws: usize = spans
+        .iter()
+        .map(|r| {
+            line[r.clone()]
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace())
+                .count()
+        })
+        .sum();
+    changed_non_ws * 100 >= total_non_ws * 75
 }
 
 fn push_coalesced(spans: &mut Vec<ByteSpan>, next: ByteSpan) {
@@ -653,6 +712,24 @@ mod tests {
         assert_eq!(r_spans.len(), 1);
         assert_eq!(&left[l_spans[0].clone()], "🌍");
         assert_eq!(&right[r_spans[0].clone()], "🚀");
+    }
+
+    #[test]
+    fn intraline_bridges_spaces_and_suppresses_unrelated_rewrites() {
+        // Multi-word phrase change bridges internal spaces into one contiguous highlight span.
+        let left = "pub fn render_header(title: &str) -> impl IntoElement";
+        let right = "pub fn render_unified_bar(window: &Window, title: &str) -> impl IntoElement";
+        let (l_spans, r_spans) = compute_intraline_spans(left, right);
+        assert_eq!(l_spans.len(), 1);
+        assert_eq!(r_spans.len(), 1);
+        assert_eq!(&right[r_spans[0].clone()], "render_unified_bar(window: &Window, ");
+
+        // Completely unrelated prose lines suppress choppy intraline confetti.
+        let unrelated_l = "A full client-side title bar with draggable title region";
+        let unrelated_r = "Every single word in this replacement sentence differs completely";
+        let (ul, ur) = compute_intraline_spans(unrelated_l, unrelated_r);
+        assert!(ul.is_empty());
+        assert!(ur.is_empty());
     }
 
     proptest! {

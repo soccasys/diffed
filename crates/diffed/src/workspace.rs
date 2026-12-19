@@ -19,14 +19,14 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Bounds, Context, FocusHandle, Focusable, FontStyle, FontWeight,
     HighlightStyle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, Render, ScrollDelta, ScrollEvent, ScrollStrategy,
-    SharedString, Styled as _, StyledText, UniformListScrollHandle, Window,
+    MouseDownEvent, ParentElement as _, PathBuilder, Pixels, Render, ScrollDelta, ScrollEvent,
+    ScrollStrategy, SharedString, Styled as _, StyledText, UniformListScrollHandle, Window,
     actions, canvas, div, fill, point, px, size, uniform_list,
 };
 
 use crate::assets::MONO_FONT_FAMILY;
 use crate::cli::LaunchConfig;
-use crate::theme::{UiTheme, syntax_rgb_to_hsla};
+use crate::theme::{SyntaxIntensity, UiTheme, blend_syntax_color};
 use crate::window_chrome::{
     apply_csd_outer_frame, render_csd_window_controls, render_header_drag_spacer,
 };
@@ -157,6 +157,7 @@ struct ActiveFileState {
 pub struct WorkspaceView {
     focus_handle: FocusHandle,
     theme: UiTheme,
+    syntax_intensity: SyntaxIntensity,
     diff_options: DiffOptions,
     fold_enabled: bool,
 
@@ -220,6 +221,7 @@ impl WorkspaceView {
         let mut view = Self {
             focus_handle,
             theme: UiTheme::for_kind(config.theme),
+            syntax_intensity: SyntaxIntensity::Muted,
             diff_options: config.diff_options,
             fold_enabled: config.fold_enabled,
 
@@ -1258,7 +1260,8 @@ impl WorkspaceView {
         let all_done = progress.total > 0 && progress.reviewed == progress.total;
 
         let has_non_default_view = self.diff_options.whitespace != WhitespaceMode::Exact
-            || !self.fold_enabled;
+            || !self.fold_enabled
+            || self.syntax_intensity != SyntaxIntensity::Muted;
 
         div()
             .w_full()
@@ -1605,6 +1608,70 @@ impl WorkspaceView {
                                                 if this.fold_enabled {
                                                     this.toggle_fold(cx);
                                                 }
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    // Syntax color intensity group
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(t.text_dim)
+                                    .child("Syntax Colors"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(4.0))
+                                    .child(
+                                        segment_pill(
+                                            "vm-syn-muted",
+                                            "Muted",
+                                            self.syntax_intensity == SyntaxIntensity::Muted,
+                                            &t,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.syntax_intensity = SyntaxIntensity::Muted;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segment_pill(
+                                            "vm-syn-full",
+                                            "Full",
+                                            self.syntax_intensity == SyntaxIntensity::Full,
+                                            &t,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.syntax_intensity = SyntaxIntensity::Full;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segment_pill(
+                                            "vm-syn-off",
+                                            "Off",
+                                            self.syntax_intensity == SyntaxIntensity::Off,
+                                            &t,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.syntax_intensity = SyntaxIntensity::Off;
+                                                cx.notify();
                                             }),
                                         ),
                                     ),
@@ -3107,27 +3174,29 @@ impl WorkspaceView {
                     )
                     .child("›"),
             )
-            .child(
-                div()
-                    .id("hscroll-col")
-                    .w(px(58.0))
-                    .text_right()
-                    .text_xs()
-                    .text_color(t.text_dim)
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.horizontal_offset_chars = 0;
-                            cx.notify();
-                        }),
-                    )
-                    .child(if offset > 0 {
-                        format!("Col {}", offset + 1)
-                    } else {
-                        "Shift+Scroll".to_string()
-                    }),
-            )
+            .when(offset > 0, |el| {
+                el.child(
+                    div()
+                        .id("hscroll-col")
+                        .px(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(t.panel_bg)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_xs()
+                        .text_color(t.text_muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(t.hover_bg).text_color(t.text))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.horizontal_offset_chars = 0;
+                                cx.notify();
+                            }),
+                        )
+                        .child(format!("Col {} ×", offset + 1)),
+                )
+            })
     }
 
     fn render_display_row(
@@ -3143,80 +3212,106 @@ impl WorkspaceView {
         let row = af.fold.display_to_row(display_idx)?;
 
         match row {
-            // Whisper-quiet fold separator without heavy boxed buttons inside the code area
+            // Torn-paper sawtooth separator clearly marking a discontinuity of hidden lines
             DisplayRow::FoldBanner {
                 segment_idx,
                 hidden_lines,
                 ..
-            } => Some(
-                div()
-                    .id(("fold-row", display_idx.0))
-                    .w_full()
-                    .h(px(DIFF_ROW_HEIGHT))
-                    .overflow_hidden()
-                    .px(px(12.0))
-                    .bg(t.sidebar_bg)
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.0))
-                    .text_xs()
-                    .text_color(t.text_dim)
-                    .child(div().flex_1().h(px(1.0)).bg(t.border))
-                    .child(format!("{hidden_lines} unchanged lines"))
-                    .child("·")
-                    .child(
-                        fold_link(
-                            SharedString::from(format!("fold-up-{segment_idx}")),
-                            "↑ +20",
-                            &t,
+            } => {
+                let fold_bg = t.fold_bg;
+                let fold_edge = t.fold_edge;
+
+                Some(
+                    div()
+                        .id(("fold-row", display_idx.0))
+                        .w_full()
+                        .h(px(DIFF_ROW_HEIGHT))
+                        .relative()
+                        .overflow_hidden()
+                        .bg(t.panel_bg)
+                        .child(
+                            // Background torn-paper sawtooth band painted strictly inside DIFF_ROW_HEIGHT
+                            canvas(
+                                |_bounds, _window, _cx| (),
+                                move |bounds: Bounds<Pixels>, _, window, _cx| {
+                                    paint_torn_paper_band(bounds, fold_bg, fold_edge, window);
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(af) = this.active_file.as_mut() {
-                                    af.fold.expand_down(segment_idx, 20);
-                                }
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        fold_link(
-                            SharedString::from(format!("fold-all-{segment_idx}")),
-                            "Expand all",
-                            &t,
+                        .child(
+                            div()
+                                .relative()
+                                .size_full()
+                                .px(px(12.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(8.0))
+                                .text_xs()
+                                .text_color(t.text_muted)
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_muted)
+                                        .child(format!("⋯  {hidden_lines} unchanged lines")),
+                                )
+                                .child(div().text_color(t.text_dim).child("·"))
+                                .child(
+                                    fold_link(
+                                        SharedString::from(format!("fold-up-{segment_idx}")),
+                                        "↑ +20",
+                                        &t,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(af) = this.active_file.as_mut() {
+                                                af.fold.expand_down(segment_idx, 20);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    fold_link(
+                                        SharedString::from(format!("fold-all-{segment_idx}")),
+                                        "Expand all",
+                                        &t,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(af) = this.active_file.as_mut() {
+                                                af.fold.expand_segment(segment_idx);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    fold_link(
+                                        SharedString::from(format!("fold-dn-{segment_idx}")),
+                                        "↓ +20",
+                                        &t,
+                                    )
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(af) = this.active_file.as_mut() {
+                                                af.fold.expand_up(segment_idx, 20);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(div().text_color(t.text_muted).child("⋯")),
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(af) = this.active_file.as_mut() {
-                                    af.fold.expand_segment(segment_idx);
-                                }
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        fold_link(
-                            SharedString::from(format!("fold-dn-{segment_idx}")),
-                            "↓ +20",
-                            &t,
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if let Some(af) = this.active_file.as_mut() {
-                                    af.fold.expand_up(segment_idx, 20);
-                                }
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(div().flex_1().h(px(1.0)).bg(t.border))
-                    .into_any_element(),
-            ),
+                        .into_any_element(),
+                )
+            }
             DisplayRow::Aligned(aligned_idx) => {
                 let aligned = td.rows.get(aligned_idx.0)?;
                 let active_hunk = af
@@ -3270,9 +3365,11 @@ impl WorkspaceView {
             row.left.as_ref(),
             Side::Left,
             row.index,
+            row.kind,
             left_sign,
             left_bg,
             is_active_hunk,
+            self.syntax_intensity,
             af,
             &t,
             self.horizontal_offset_chars,
@@ -3281,9 +3378,11 @@ impl WorkspaceView {
             row.right.as_ref(),
             Side::Right,
             row.index,
+            row.kind,
             right_sign,
             right_bg,
             is_active_hunk,
+            self.syntax_intensity,
             af,
             &t,
             self.horizontal_offset_chars,
@@ -3941,9 +4040,11 @@ fn render_side_cell(
     side_line: Option<&SideLine>,
     side: Side,
     aligned_row: AlignedRowIndex,
+    row_kind: AlignedRowKind,
     gutter_sign: &'static str,
     bg: gpui::Rgba,
     is_active_hunk: bool,
+    syntax_intensity: SyntaxIntensity,
     af: &ActiveFileState,
     t: &UiTheme,
     horiz_offset: usize,
@@ -3996,12 +4097,25 @@ fn render_side_cell(
                         }
                         let mut style = HighlightStyle::default();
                         if let Some(fg) = run.fg {
-                            style.color = Some(syntax_rgb_to_hsla(fg));
+                            let strength = match syntax_intensity {
+                                SyntaxIntensity::Off => 0.0,
+                                SyntaxIntensity::Full => 1.0,
+                                SyntaxIntensity::Muted => {
+                                    if row_kind == AlignedRowKind::Unchanged {
+                                        0.36
+                                    } else {
+                                        0.20
+                                    }
+                                }
+                            };
+                            if strength > 0.0 {
+                                style.color = Some(blend_syntax_color(fg, t.text, strength));
+                            }
                         }
-                        if run.bold {
+                        if syntax_intensity != SyntaxIntensity::Off && run.bold {
                             style.font_weight = Some(FontWeight::BOLD);
                         }
-                        if run.italic {
+                        if syntax_intensity != SyntaxIntensity::Off && run.italic {
                             style.font_style = Some(FontStyle::Italic);
                         }
                         if run.active_search_match {
@@ -4069,6 +4183,76 @@ fn render_side_cell(
                 .child(gutter_sign),
         )
         .child(content_elem)
+}
+
+/// Paints a torn-paper / sawtooth band strictly inside `bounds` (`DIFF_ROW_HEIGHT`) so
+/// collapsed unchanged-line gaps look unmistakably like physical file discontinuities
+/// without altering `uniform_list` row height.
+fn paint_torn_paper_band(
+    bounds: Bounds<Pixels>,
+    fill_color: gpui::Rgba,
+    edge_color: gpui::Rgba,
+    window: &mut Window,
+) {
+    let x0 = f32::from(bounds.origin.x);
+    let y0 = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    if w <= 2.0 || h <= 6.0 {
+        return;
+    }
+
+    let step = 8.0_f32;
+    let amp = 2.5_f32;
+    let top_hi = y0 + 0.5;
+    let top_lo = y0 + 0.5 + amp;
+    let bot_hi = y0 + h - 0.5 - amp;
+    let bot_lo = y0 + h - 0.5;
+
+    let steps = (w / step).ceil() as usize;
+
+    // 1. Filled torn-paper polygon
+    let mut fill_pb = PathBuilder::fill();
+    fill_pb.move_to(point(px(x0), px(top_lo)));
+    for i in 1..=steps {
+        let x = (x0 + (i as f32) * step).min(x0 + w);
+        let y = if i % 2 == 1 { top_hi } else { top_lo };
+        fill_pb.line_to(point(px(x), px(y)));
+    }
+    fill_pb.line_to(point(px(x0 + w), px(bot_hi)));
+    for i in (0..steps).rev() {
+        let x = (x0 + (i as f32) * step).min(x0 + w);
+        let y = if i % 2 == 1 { bot_lo } else { bot_hi };
+        fill_pb.line_to(point(px(x), px(y)));
+    }
+    fill_pb.close();
+    if let Ok(path) = fill_pb.build() {
+        window.paint_path(path, fill_color);
+    }
+
+    // 2. Crisp 1 px stroke along top torn edge
+    let mut top_stroke = PathBuilder::stroke(px(1.0));
+    top_stroke.move_to(point(px(x0), px(top_lo)));
+    for i in 1..=steps {
+        let x = (x0 + (i as f32) * step).min(x0 + w);
+        let y = if i % 2 == 1 { top_hi } else { top_lo };
+        top_stroke.line_to(point(px(x), px(y)));
+    }
+    if let Ok(path) = top_stroke.build() {
+        window.paint_path(path, edge_color);
+    }
+
+    // 3. Crisp 1 px stroke along bottom torn edge
+    let mut bot_stroke = PathBuilder::stroke(px(1.0));
+    bot_stroke.move_to(point(px(x0), px(bot_hi)));
+    for i in 1..=steps {
+        let x = (x0 + (i as f32) * step).min(x0 + w);
+        let y = if i % 2 == 1 { bot_lo } else { bot_hi };
+        bot_stroke.line_to(point(px(x), px(y)));
+    }
+    if let Ok(path) = bot_stroke.build() {
+        window.paint_path(path, edge_color);
+    }
 }
 
 fn char_offset_to_byte(s: &str, char_offset: usize) -> usize {
