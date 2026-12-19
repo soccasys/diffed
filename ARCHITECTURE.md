@@ -59,6 +59,7 @@ Consistent canonical representations across `diffed-core` prevent off-by-one bug
 - **Git Engine:** `gix` (gitoxide), pure Rust, strictly read-only access.
 - **Line & Intraline Diff:** `imara-diff` (Histogram algorithm for line diffs; bounded token-level diff for modified line pairs).
 - **Syntax Highlighting:** `syntect` (TextMate grammars, pure Rust) wrapped behind a `Highlighter` facade with strict size/line-length guards.
+- **Image Metadata Probing:** `imagesize` (zero-dependency pure Rust) in `diffed-core` for header-only raster dimension probing prior to full pixel decoding; GPUI's built-in raster & `resvg`/`usvg` SVG decoders run off-thread in `diffed`.
 - **Filesystem Watching:** `notify` (with debouncing and ignore-aware directory filtering).
 - **Content Hashing:** `blake3` for diff content fingerprinting and directory comparison fast paths.
 
@@ -102,8 +103,9 @@ Every selected file pair flows through a deterministic, cancellable pipeline in 
 
 ```mermaid
 flowchart LR
-    Raw["Raw Left & Right Bytes"] --> Guard["Binary, Size & UTF-8 Guard"]
-    Guard --> Split["Line Split & Whitespace Normalization"]
+    Raw["Raw Left & Right Bytes"] --> Guard["Image, Binary, Size & UTF-8 Guard"]
+    Guard -->|"Supported Image"| ImgDecode["Off-Thread Image/SVG Decode<br/>(GPUI RenderImage + Viewport)"]
+    Guard -->|"Text"| Split["Line Split & Whitespace Normalization"]
     Split --> LineDiff["Histogram Line Diff<br/>(imara-diff)"]
     LineDiff --> Align["Row-Aligned Padding<br/>(AlignedRow Table)"]
     Align --> Intra["Bounded Intraline Diff<br/>(Tokenized Modified Pairs)"]
@@ -114,10 +116,15 @@ flowchart LR
 
 ### Stage Contracts & Complexity Bounds
 
-1. **Binary, Size & Encoding Guard (`FR-12`, `NFR-5`):**
-   - Inspect the first 8 KiB for NUL bytes to classify binary files; binary pairs short-circuit immediately to a `BinaryDiffSummary` (left/right sizes, digest) without allocating line arrays.
+1. **Image, Binary, Size & Encoding Guard (`FR-12`, `FR-21`, `NFR-5`):**
+   - `diffed_core::image::classify_image_pair` inspects magic bytes first for raster images (`PNG`, `JPEG`, `WebP`, `GIF`, `BMP`, `TIFF`, `ICO`, plus extension-guarded `PNM`) and leading XML/root structure for `SVG` so extensionless `git difftool` temp paths are recognized without false positives on ordinary text or HTML.
+   - Before decoding full pixel buffers, enforce explicit image safety guardrails (opt-in via `force_large`):
+     - `max_image_bytes = 25 MiB`
+     - `max_image_dimension = 16,384 px` and `max_image_pixels = 64 MP` (probed from headers via `imagesize` / `<svg>` attribute parsing to stop decompression bombs with zero pixel allocations).
+   - For `SVG` pairs, `DiffOptions::prefer_image_view` (`true` by default) selects `FileDiffBody::Image`; toggling to `Source` sets `prefer_image_view = false` so the exact same pipeline computes a full text diff with XML syntax highlighting, folding, and in-diff search.
+   - For non-image files, inspect the first 8 KiB for NUL bytes to classify binary files; binary pairs short-circuit immediately to a `BinaryDiffSummary` (left/right sizes, digest) without allocating line arrays.
    - Decode UTF-8 directly when valid; otherwise apply `String::from_utf8_lossy` and attach a `NonUtf8Warning` banner flag so the file still renders honestly.
-   - Enforce explicit degradation thresholds (default constants, tunable in code):
+   - Enforce explicit text degradation thresholds (default constants, tunable in code):
      - `MAX_FULL_DIFF_BYTES = 10 MiB`: above this threshold, show a large-file warning requiring explicit opt-in to diff.
      - `MAX_SYNTAX_BYTES = 2 MiB` and `MAX_SYNTAX_LINE_BYTES = 4,096`: above these limits, disable `syntect` on the file or oversized line so TextMate regex backtracking can never stall worker threads.
 2. **Line Diff & Row-Aligned Padding (`FR-7`, `FR-16`):**
@@ -210,6 +217,12 @@ sequenceDiagram
   - Active hunk visual framing: 3 px left accent rail, subtle 1 px top/bottom overlay frame, brightened line numbers, accent-tinted center divider, click-to-focus on any hunk row, and a full-width accent marker on the active band in the **`OverviewBar`**.
   - Synchronized left and right panes with trackpad horizontal scroll, `Shift+wheel`, `Shift+Left/Right`, and a synced clickable horizontal scrollbar along the bottom.
   - Floating in-diff search bar (`Ctrl/Cmd+F`) and custom-painted interactive **`OverviewBar`** along the right edge (`FR-10`).
+- **Side-by-Side Image Diff View (`crates/diffed/src/image_view.rs`, `FR-21`):**
+  - Decodes raster images and SVGs off the UI thread on GPUI's background executor via `gpui::Image::to_image_data` + `SvgRenderer` (applying EXIF orientation on raster formats and 2× smooth rasterization on SVGs), guarded by `file_diff_gen`.
+  - Explicitly reclaims GPU sprite-atlas textures via `cx.drop_image` whenever the active file is replaced or cleared.
+  - Renders a fixed two-column **Before / After** split with a 32 px metadata & viewport control toolbar (format, dimension delta, byte delta, synced zoom `−`/`+`/`1:1`/`Fit`, and `Check`/`Dark`/`Light` backdrop toggle) plus 26 px colorblind-safe side headers (`- Before` / `+ After`).
+  - Uses a clipped GPUI `canvas` backed by `diffed_core::ImageViewportState` so Fit mode computes one shared proportional scale (`min(avail_w / max_w, avail_h / max_h, 1.0)`), zoom/pan stay locked in sync across both panes (drag-to-pan, scroll-to-pan, `Ctrl/Cmd+Scroll` zoom, double-click Fit↔100%), and transparency backdrops paint strictly inside each image's framed bounds.
+  - Preserves zoom, pan, and SVG `Image`/`Source` mode across live auto-reloads of the same file while resetting zoom/pan (and SVG view mode) on file switch and preserving the session's backdrop choice.
 - **`TargetPickerModal` (`Ctrl/Cmd+P`):** Keyboard-navigable overlay to switch pending scopes, enter arbitrary rev/range specs or 2-way file/directory paths, or pick single commits / **inclusive** multi-commit ranges (`older^..newer`) from recent history (`FR-2`, `FR-6`).
 
 ### Window Decorations & Linux/Wayland CSD Chrome (`crates/diffed/src/window_chrome.rs`)
@@ -246,7 +259,9 @@ CLI launch supports:
 | Failure / Edge Case | Architectural Behavior | User-Visible Feedback |
 | :--- | :--- | :--- |
 | **Not a Git repo / invalid revision** | Target resolver returns typed `TargetError`; never panics. | Inline error banner + Target Picker stays usable to choose a valid repo, revision, or file/dir pair. |
-| **Binary file detected** | Short-circuit before line splitting and highlighting. | Clear binary-file summary card (left/right sizes, type/mode change). |
+| **Binary file detected** | Short-circuit non-image binaries before line splitting and highlighting. | Clear binary-file summary card (left/right sizes, type/mode change). |
+| **Oversized image ($> 25\text{ MiB}$, $> 16{,}384\text{ px}$, or $> 64\text{ MP}$)** | Reject before full pixel decode using header-only dimension probing (`imagesize` / `<svg>`). | Deferred-load card explaining the byte or pixel safety limit with explicit `Load Diff Anyway` opt-in. |
+| **Corrupted or mismatched image side** | Isolate decode/format errors per side (`DecodedImageSide::Invalid`). | Valid side renders normally while the invalid side displays an explicit decode error card with byte size. |
 | **Non-UTF-8 text file** | Decode via lossy UTF-8 (`U+FFFD`) and diff normally. | Non-intrusive banner noting non-UTF-8 encoding was decoded lossily. |
 | **Huge file ($> 10\text{ MiB}$) or minified line ($> 4\text{ KiB}$)** | Skip heavy passes automatically (`syntect` / intraline) or require explicit user confirmation before diffing giant blobs. | Explicit banner explaining which pass was disabled to preserve responsiveness, with opt-in action where safe. |
 | **File deleted or renamed during live reload** | Snapshot reconciles entries cleanly; if active file disappeared, keep diff pane safe without dangling indices. | Banner indicating the previously viewed file is no longer in the diff; select next valid entry or keep empty state cleanly. |

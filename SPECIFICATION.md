@@ -4,7 +4,7 @@
 
 - **[1. Problem Statement & Motivation](#1-problem-statement--motivation):** Why existing local diff tools and web code-review UIs leave a gap for local human code review.
 - **[2. Core Design Principles](#2-core-design-principles):** Five non-negotiable principles governing product and UX trade-offs.
-- **[3. Functional Requirements](#3-functional-requirements):** Numbered behavioral contract (`FR-1`–`FR-20`) covering comparison sources, visual diff presentation, navigation/filtering, live review workflow, UI/UX standards, and deferred scope.
+- **[3. Functional Requirements](#3-functional-requirements):** Numbered behavioral contract (`FR-1`–`FR-21`) covering comparison sources, visual text & image diff presentation, navigation/filtering, live review workflow, UI/UX standards, and deferred scope.
 - **[4. Non-Functional Requirements](#4-non-functional-requirements):** Concrete latency, platform, safety, resource, and testability constraints.
 - **[5. Explicit Non-Goals](#5-explicit-non-goals):** Capabilities deliberately excluded to keep `diffed` sharp and maintainable.
 
@@ -60,11 +60,19 @@ Engineers conducting code reviews locally face an awkward split between two cate
 - **FR-10 (Overview Change Bar):** The diff viewport must include a vertical overview strip alongside the scrollbar indicating the relative positions of added, deleted, and modified regions across the entire file, allowing the user to click or drag to jump directly to any region.
 - **FR-11 (Context Folding & Expansion):** Unchanged regions outside a configurable number of surrounding context lines must be collapsible (with a default collapsed state or one-action toggle), displaying an inline separator indicating the hidden line count and controls to expand incrementally (e.g., +20 lines up/down) or expand the full gap.
 - **FR-12 (Special Files & Edge-Case Representation):** `diffed` must detect and represent non-standard file changes cleanly without rendering garbage bytes or crashing:
-  - Binary files: display a clear binary-file banner with left/right byte sizes (and hash/type if available).
+  - Non-image binary files: display a clear binary-file banner with left/right byte sizes (and hash/type if available); supported image formats render visually per `FR-21`.
   - Pure renames and copies (in Git mode): show the old-to-new path transition and similarity percentage (and render any content edits normally if modified).
   - File mode / executable bit changes and symlinks (showing symlink target diffs).
   - Non-UTF-8 text files: decode lossily with a visible encoding warning banner rather than failing to display.
   - Empty or one-sided files (added/deleted): render cleanly without spurious empty-line mismatches.
+- **FR-21 (Side-by-Side Image & SVG Diff):**
+  - *The "Why":* UI assets, icons, diagrams, and generated screenshots frequently change alongside code. Falling back to a "Binary File" placeholder forces reviewers out of `diffed` into external viewers, while inspecting `.svg` files purely as XML obscures visual regressions.
+  - *The "What":* When comparing supported raster images (`PNG`, `JPEG`, `WebP`, `GIF`, `BMP`, `TIFF`, `ICO`, `PNM`) or vector `SVG` files—detected reliably from file content/magic bytes (so extensionless `git difftool` temp files work seamlessly)—`diffed` must render side-by-side **Before** and **After** views with:
+    - Fixed two-column Before / After layout (displaying explicit missing-side placeholders for added or deleted images so left = base / right = target spatial semantics never shift).
+    - Summary and per-side metadata: format, pixel dimensions (calling out dimension changes), frame count for animated images, byte delta, and identical-file indication.
+    - Synchronized viewport controls: shared proportional **Fit** scaling (scaled to the larger width/height across both sides, capped at 100% by default so dimension changes stay proportionally visible without blurring small icons), synchronized zoom (`Fit`, `1:1` / `100%`, zoom in/out, double-click toggle, `Ctrl/Cmd+Scroll`), synchronized drag and scroll panning, and a transparency backdrop toggle (`Checkerboard`, `Dark`, `Light`).
+    - **SVG dual-mode inspection:** `.svg` files open in visual side-by-side Image view by default with a 1-click **`Image` / `Source`** toggle (`v`) to inspect the full syntax-highlighted XML text diff.
+    - **Graceful guardrails:** oversized raw files or extreme pixel dimensions (decompression bombs) defer decoding behind a safety banner with explicit opt-in; a corrupt or non-image opposite side renders an explicit error card without hiding a valid image on the other side.
 
 ### 3.3 Navigation, Search & Noise Controls
 

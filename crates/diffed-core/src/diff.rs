@@ -3,7 +3,10 @@ use std::ops::Range;
 
 use imara_diff::{Algorithm, Diff, InternedInput, TokenSource};
 
-use crate::types::{AlignedRowIndex, ByteSpan, DiffOptions, EolKind, LineNumber, LineStats, WhitespaceMode};
+use crate::image::{ImageDiffData, ImagePairClassification, classify_image_pair};
+use crate::types::{
+    AlignedRowIndex, ByteSpan, DiffOptions, EolKind, LineNumber, LineStats, RelPath, WhitespaceMode,
+};
 
 /// Number of initial bytes inspected for NUL-byte binary classification.
 const BINARY_SNIFF_LEN: usize = 8 * 1024;
@@ -116,6 +119,7 @@ pub struct TextDiff {
 #[derive(Debug, Clone)]
 pub enum FileDiffBody {
     Text(TextDiff),
+    Image(ImageDiffData),
     Binary(BinaryDiffSummary),
     Symlink {
         left_target: Option<String>,
@@ -125,6 +129,7 @@ pub enum FileDiffBody {
         left_bytes: usize,
         right_bytes: usize,
         limit_bytes: usize,
+        reason: Option<String>,
     },
     Error(String),
 }
@@ -228,6 +233,35 @@ pub fn compute_file_diff(
     right_bytes: Option<&[u8]>,
     options: &DiffOptions,
 ) -> FileDiffBody {
+    compute_file_diff_with_path(None, left_bytes, right_bytes, options)
+}
+
+/// Computes a full [`FileDiffBody`] from optional left/right raw byte buffers, using `path`
+/// as an optional format hint (e.g. for `.svg` and `.pnm` detection).
+pub fn compute_file_diff_with_path(
+    path: Option<&RelPath>,
+    left_bytes: Option<&[u8]>,
+    right_bytes: Option<&[u8]>,
+    options: &DiffOptions,
+) -> FileDiffBody {
+    match classify_image_pair(path, left_bytes, right_bytes, options) {
+        ImagePairClassification::Image(img) => return FileDiffBody::Image(img),
+        ImagePairClassification::TooLarge {
+            left_bytes,
+            right_bytes,
+            limit_bytes,
+            reason,
+        } => {
+            return FileDiffBody::TooLarge {
+                left_bytes,
+                right_bytes,
+                limit_bytes,
+                reason: Some(reason),
+            };
+        }
+        ImagePairClassification::NotImage | ImagePairClassification::SvgPreferSource => {}
+    }
+
     let left_len = left_bytes.map_or(0, |b| b.len());
     let right_len = right_bytes.map_or(0, |b| b.len());
 
@@ -250,6 +284,7 @@ pub fn compute_file_diff(
             left_bytes: left_len,
             right_bytes: right_len,
             limit_bytes: options.max_full_diff_bytes,
+            reason: None,
         };
     }
 

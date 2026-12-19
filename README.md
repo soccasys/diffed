@@ -7,6 +7,7 @@
 - **Unified Local Diffing:** Inspect Git pending changes (`All`, `Unstaged`, `Staged`, plus untracked files), single commits, contiguous commit ranges (`A..B` / `A...B`, or inclusive multi-commit selection in the `Ctrl/Cmd+P` picker), or any two arbitrary files or directories on disk (including drop-in `git difftool` usage).
 - **Commits + Directory Tree Sidebar & Guided Review:** View `All Changes (Combined)` alongside every commit in the range above a collapsible, compacted directory tree (with folder review rollups, deleted-subtree indicators, moved-directory & rename origin hints, and a `Tree`/`Flat` toggle), and click **`Mark Reviewed →`** (`r`) to auto-advance smoothly through unreviewed files.
 - **Row-Aligned Side-by-Side Diffs:** Instant non-blocking diff rendering with asynchronous cancellable `syntect` syntax highlighting, word/token intraline highlights, whisper-quiet collapsible context separators (`↑ +20`, `Expand all`, `↓ +20`), an interactive overview change bar, synced horizontal scrolling (`Shift+Scroll` / trackpad / scrollbar), and in-diff text search (`Ctrl/Cmd+F`).
+- **Side-by-Side Image & SVG Diffs:** Compare `PNG`, `JPEG`, `WebP`, `GIF`, `BMP`, `TIFF`, `ICO`, `PNM`, and `SVG` files side by side with shared proportional Fit scaling, synchronized zoom & drag-pan, format/dimension/byte-delta metadata, a `Checkerboard` / `Dark` / `Light` transparency backdrop toggle, and a 1-click **`Image` / `Source`** toggle (`v`) for `.svg` files.
 - **Focused Chrome & Cross-Platform Windowing:** Single unified 38 px header bar integrating Wayland client-side drag and min/max/close controls (with native server-side decorations where supported), plus a clean `View ▾` settings popover and bundled `Liberation Mono` across Linux, macOS, and Windows.
 - **Strictly Read-Only & Live Reload:** Zero mutations to files or Git state, with debounced background reload and automatic stale-review invalidation if a reviewed file changes underneath you.
 
@@ -88,13 +89,18 @@ git difftool --extcmd="diffed"
 | `z` | Toggle context folding (also in `View ▾`) |
 | `w` | Cycle whitespace mode (also in `View ▾`) |
 | `t` | Toggle Dark / Light theme (also in `View ▾`) |
-| `Shift+Scroll` / `Shift+Left` / `Shift+Right` | Pan both diff panes horizontally |
+| `Shift+Scroll` / `Shift+Left` / `Shift+Right` | Pan both text diff panes horizontally |
+| `+` / `-` / `Ctrl/Cmd+Scroll` | Zoom both image diff panes in / out |
+| `0` / `1` / Double-click | Reset image zoom to proportional `Fit` / `1:1` (100%) / toggle Fit↔100% |
+| Drag / Scroll (on zoomed image) | Pan both image diff panes in sync |
+| `b` | Cycle image transparency backdrop (`Check` / `Dark` / `Light`) |
+| `v` | Toggle `.svg` files between visual `Image` view and XML `Source` diff |
 | `Esc` | Close active overlay or exit text input |
 | `Ctrl/Cmd+Q` | Quit `diffed` |
 
 ## Documentation
 
-- [`SPECIFICATION.md`](SPECIFICATION.md) — **What & Why:** Problem statement, core design principles, numbered v1 functional requirements (`FR-1`–`FR-20`), non-functional requirements, deferred future scope (such as inline review comments), and explicit non-goals.
+- [`SPECIFICATION.md`](SPECIFICATION.md) — **What & Why:** Problem statement, core design principles, numbered v1 functional requirements (`FR-1`–`FR-21`), non-functional requirements, deferred future scope (such as inline review comments), and explicit non-goals.
 - [`ARCHITECTURE.md`](ARCHITECTURE.md) — **How:** Cargo workspace boundary (`diffed-core` vs. raw GPUI `diffed`), canonical coordinates, `gix`/`imara-diff`/`syntect` pipeline, Wayland/CSD window chrome, live-reload concurrency model, and degradation semantics.
 - [`TESTING.md`](TESTING.md) — **Verification:** Headless-first testing strategy, automated test suites, seven non-negotiable Core Invariants, and cross-platform manual QA checklist.
 - [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md) — Attribution index for bundled fonts (`Liberation Mono`, SIL OFL 1.1) and embedded crate assets.
@@ -109,6 +115,7 @@ diffed/
 │   │   └── src/
 │   │       ├── types.rs           # Canonical IDs, line numbers, digests, options
 │   │       ├── diff.rs            # Histogram diff, row alignment, intraline spans
+│   │       ├── image.rs           # Image/SVG sniffing, dimension guardrails & viewport math
 │   │       ├── highlight.rs       # Guarded syntect highlighter & UTF-8 span merger
 │   │       ├── fold.rs            # O(log K) context folding projection
 │   │       ├── search.rs          # Unicode-safe in-diff search
@@ -122,6 +129,7 @@ diffed/
 │           ├── main.rs            # Entrypoint & GPUI application bootstrap
 │           ├── cli.rs             # clap CLI & target resolution
 │           ├── assets.rs          # Embedded AssetSource & font registration
+│           ├── image_view.rs      # Off-thread GPUI image/SVG decoding & side-by-side canvas
 │           ├── theme.rs           # Colorblind-safe Dark & Light themes
 │           ├── window_chrome.rs   # Server/Client decorations & Wayland CSD chrome
 │           └── workspace.rs       # WorkspaceView, FileList, DiffView, OverviewBar, Picker

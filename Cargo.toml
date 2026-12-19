@@ -31,6 +31,7 @@ gix = { version = "0.91", default-features = false, features = [
 gpui = "0.3"
 gpui_platform = { version = "0.3", features = ["wayland", "x11", "font-kit"] }
 ignore = "0.4"
+imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp", "tiff", "ico", "pnm"] }
 imara-diff = "0.2"
 notify = "9.0"
 proptest = "1.12"

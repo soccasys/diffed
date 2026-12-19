@@ -266,7 +266,7 @@ impl GenerationId {
     }
 }
 
-/// Configuration options controlling diff and syntax guardrails.
+/// Configuration options controlling diff, image, and syntax guardrails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiffOptions {
     pub whitespace: WhitespaceMode,
@@ -276,6 +276,10 @@ pub struct DiffOptions {
     pub max_syntax_line_bytes: usize,
     pub max_intraline_hunk_lines: usize,
     pub max_intraline_line_bytes: usize,
+    pub max_image_bytes: usize,
+    pub max_image_pixels: u64,
+    pub max_image_dimension: u32,
+    pub prefer_image_view: bool,
     pub force_large: bool,
 }
 
@@ -289,6 +293,10 @@ impl Default for DiffOptions {
             max_syntax_line_bytes: 4096,
             max_intraline_hunk_lines: 200,
             max_intraline_line_bytes: 4096,
+            max_image_bytes: 25 * 1024 * 1024,
+            max_image_pixels: 64_000_000,
+            max_image_dimension: 16_384,
+            prefer_image_view: true,
             force_large: false,
         }
     }

@@ -1,6 +1,8 @@
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -9,23 +11,28 @@ use diffed_core::{
     AlignedRow, AlignedRowIndex, AlignedRowKind, ChangeStatus, ChangedFileEntry, CommitInfo,
     ComparisonTarget, DiffOptions, DiffSearchState, DiffSnapshot, DiffSource, DiffWatcher,
     DisplayRow, DisplayRowIndex, FileDiffBody, FileIdentity, FileReviewStatus, FileTreeRow,
-    FoldProjection, GenerationId, GitDiffSource, HighlightedDiff, PendingScope, RangeSemantics,
-    RangeViewMode, ReviewState, Side, SideLine, ThemeKind, WatchSignal, WatchStatus,
-    WhitespaceMode, ancestor_dir_prefixes, build_file_tree, compute_file_diff,
-    highlight_text_diff_cancellable, merge_styled_runs, open_source_for_target,
-    parse_git_spec_target, tree_file_order, warm_syntax_assets,
+    FoldProjection, GenerationId, GitDiffSource, HighlightedDiff, IMAGE_PANE_PADDING,
+    ImageBackdrop, ImageDimensions, ImageViewportState, ImageZoomMode, PendingScope,
+    RangeSemantics, RangeViewMode, RelPath, ReviewState, Side, SideLine, ThemeKind, WatchSignal,
+    WatchStatus, WhitespaceMode, ancestor_dir_prefixes, build_file_tree,
+    compute_file_diff_with_path, highlight_text_diff_cancellable, is_svg_pair, merge_styled_runs,
+    open_source_for_target, parse_git_spec_target, tree_file_order, warm_syntax_assets,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Bounds, Context, FocusHandle, Focusable, FontStyle, FontWeight,
     HighlightStyle, InteractiveElement as _, IntoElement, KeyBinding, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement as _, PathBuilder, Pixels, Render, ScrollDelta, ScrollEvent,
-    ScrollStrategy, SharedString, Styled as _, StyledText, UniformListScrollHandle, Window,
-    actions, canvas, div, fill, point, px, size, uniform_list,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, PathBuilder, Pixels, Render,
+    ScrollDelta, ScrollEvent, ScrollStrategy, SharedString, Styled as _, StyledText,
+    UniformListScrollHandle, Window, actions, canvas, div, fill, point, px, size, uniform_list,
 };
 
 use crate::assets::MONO_FONT_FAMILY;
 use crate::cli::LaunchConfig;
+use crate::image_view::{
+    DecodedImagePair, DecodedImageSide, decode_image_diff, format_image_diff_summary,
+    format_side_meta, format_zoom_label, render_image_canvas,
+};
 use crate::theme::{SyntaxIntensity, UiTheme, blend_syntax_color};
 use crate::window_chrome::{
     apply_csd_outer_frame, render_csd_window_controls, render_header_drag_spacer,
@@ -144,6 +151,8 @@ enum ActiveInput {
 struct ActiveFileState {
     entry: ChangedFileEntry,
     body: FileDiffBody,
+    decoded_image: Option<DecodedImagePair>,
+    svg_toggleable: bool,
     highlighted: HighlightedDiff,
     fold: FoldProjection,
     search: DiffSearchState,
@@ -188,6 +197,12 @@ pub struct WorkspaceView {
     highlight_cancel: Arc<AtomicBool>,
     diff_scroll: UniformListScrollHandle,
     horizontal_offset_chars: usize,
+
+    // Synchronized side-by-side image diff viewport state
+    image_viewport: ImageViewportState,
+    image_pane_size: Rc<Cell<(f32, f32)>>,
+    image_drag_last: Option<(f32, f32)>,
+    svg_source_mode: bool,
 
     // UI overlays & interactive inputs
     active_input: ActiveInput,
@@ -250,6 +265,11 @@ impl WorkspaceView {
             diff_scroll: UniformListScrollHandle::new(),
             horizontal_offset_chars: 0,
 
+            image_viewport: ImageViewportState::default(),
+            image_pane_size: Rc::new(Cell::new((600.0, 480.0))),
+            image_drag_last: None,
+            svg_source_mode: false,
+
             active_input: ActiveInput::None,
             view_menu_open: false,
             search_open: false,
@@ -291,8 +311,11 @@ impl WorkspaceView {
             self.review_state.clear();
             self.collapsed_dirs.clear();
             self.selected_file_id = None;
-            self.active_file = None;
+            self.clear_active_file(cx);
             self.horizontal_offset_chars = 0;
+            self.image_viewport.reset_for_new_file();
+            self.image_drag_last = None;
+            self.svg_source_mode = false;
         }
         self.commit_body_expanded = false;
         self.picker_open = false;
@@ -319,18 +342,29 @@ impl WorkspaceView {
         self.source = Some(source.clone());
         self.apply_snapshot(snapshot, false, cx);
         if let Some(entry) = self.selected_entry().cloned() {
+            let mut opts = self.diff_options;
+            opts.prefer_image_view = !self.svg_source_mode;
             let content = source.load_content(&entry);
-            let body = build_file_diff_body(&content, &self.diff_options);
+            let svg_toggleable = is_svg_pair(
+                Some(&entry.path),
+                content.left.as_deref(),
+                content.right.as_deref(),
+            );
+            let body = build_file_diff_body(&entry.path, &content, &opts);
+            let decoded_image = match &body {
+                FileDiffBody::Image(img) => Some(decode_image_diff(img, &cx.svg_renderer())),
+                _ => None,
+            };
             let highlighted = match &body {
                 FileDiffBody::Text(td) => diffed_core::highlight_text_diff(
                     &entry.path,
                     td,
                     self.theme.kind,
-                    &self.diff_options,
+                    &opts,
                 ),
                 _ => HighlightedDiff::default(),
             };
-            self.apply_file_diff(entry, body, highlighted, cx);
+            self.apply_file_diff(entry, body, decoded_image, svg_toggleable, highlighted, cx);
         }
     }
 
@@ -457,7 +491,7 @@ impl WorkspaceView {
                 self.load_file_diff(entry, preserve_scroll, cx);
             }
         } else {
-            self.active_file = None;
+            self.clear_active_file(cx);
         }
 
         cx.notify();
@@ -490,19 +524,30 @@ impl WorkspaceView {
         self.file_diff_gen = self.file_diff_gen.next();
         let gen_id = self.file_diff_gen;
         self.loading_file = true;
-        let opts = self.diff_options;
+        let mut opts = self.diff_options;
+        opts.prefer_image_view = !self.svg_source_mode;
         let theme_kind = self.theme.kind;
+        let svg_renderer = cx.svg_renderer();
         cx.notify();
 
         // Two-phase async loading:
-        // Phase 1 computes and renders the aligned diff immediately (~1-5 ms).
+        // Phase 1 computes aligned text diffs (~1-5 ms) or decodes images off-thread.
         // Phase 2 fills in syntax highlighting asynchronously without blocking display.
         cx.spawn(async move |weak, cx| {
-            let (entry, body) = cx
+            let (entry, body, decoded_image, svg_toggleable) = cx
                 .background_spawn(async move {
                     let content = source.load_content(&entry);
-                    let body = build_file_diff_body(&content, &opts);
-                    (entry, body)
+                    let svg_toggleable = is_svg_pair(
+                        Some(&entry.path),
+                        content.left.as_deref(),
+                        content.right.as_deref(),
+                    );
+                    let body = build_file_diff_body(&entry.path, &content, &opts);
+                    let decoded_image = match &body {
+                        FileDiffBody::Image(img) => Some(decode_image_diff(img, &svg_renderer)),
+                        _ => None,
+                    };
+                    (entry, body, decoded_image, svg_toggleable)
                 })
                 .await;
 
@@ -518,7 +563,14 @@ impl WorkspaceView {
                         return false;
                     }
                     this.loading_file = false;
-                    this.apply_file_diff(entry, body, HighlightedDiff::default(), cx);
+                    this.apply_file_diff(
+                        entry,
+                        body,
+                        decoded_image,
+                        svg_toggleable,
+                        HighlightedDiff::default(),
+                        cx,
+                    );
                     if let Some(row) = anchor_row {
                         this.diff_scroll.scroll_to_item(row, ScrollStrategy::Top);
                     } else {
@@ -555,13 +607,25 @@ impl WorkspaceView {
         .detach();
     }
 
+    fn clear_active_file(&mut self, cx: &mut Context<Self>) {
+        if let Some(prev) = self.active_file.take()
+            && let Some(img) = prev.decoded_image
+        {
+            img.release_from_gpui(cx);
+        }
+    }
+
     fn apply_file_diff(
         &mut self,
         mut entry: ChangedFileEntry,
         body: FileDiffBody,
+        decoded_image: Option<DecodedImagePair>,
+        svg_toggleable: bool,
         highlighted: HighlightedDiff,
         cx: &mut Context<Self>,
     ) {
+        self.clear_active_file(cx);
+        self.image_drag_last = None;
         let (fold, max_line_chars) = match &body {
             FileDiffBody::Text(td) => {
                 entry.stats = Some(td.stats);
@@ -609,6 +673,8 @@ impl WorkspaceView {
         self.active_file = Some(ActiveFileState {
             entry,
             body,
+            decoded_image,
+            svg_toggleable,
             highlighted,
             fold,
             search,
@@ -702,6 +768,9 @@ impl WorkspaceView {
         self.selected_file_id = Some(id);
         self.horizontal_offset_chars = 0;
         self.diff_options.force_large = false;
+        self.svg_source_mode = false;
+        self.image_viewport.reset_for_new_file();
+        self.image_drag_last = None;
         if let Some(entry) = self.selected_entry().cloned() {
             self.load_file_diff(entry, false, cx);
         }
@@ -1140,6 +1209,186 @@ impl WorkspaceView {
         self.set_target(target, true, window, cx);
     }
 
+    fn is_viewing_image(&self) -> bool {
+        self.active_file
+            .as_ref()
+            .is_some_and(|af| matches!(af.body, FileDiffBody::Image(_)))
+    }
+
+    fn active_image_dims(&self) -> (Option<ImageDimensions>, Option<ImageDimensions>) {
+        let Some(af) = &self.active_file else {
+            return (None, None);
+        };
+        if let Some(decoded) = &af.decoded_image {
+            return (decoded.left_dimensions(), decoded.right_dimensions());
+        }
+        if let FileDiffBody::Image(img) = &af.body {
+            return (img.left.dimensions(), img.right.dimensions());
+        }
+        (None, None)
+    }
+
+    fn active_image_effective_scale(&self) -> f32 {
+        let (left_dims, right_dims) = self.active_image_dims();
+        let (pane_w, pane_h) = self.image_pane_size.get();
+        self.image_viewport
+            .effective_scale(left_dims, right_dims, pane_w, pane_h, IMAGE_PANE_PADDING)
+    }
+
+    fn clamp_image_pan(&mut self) {
+        let (left_dims, right_dims) = self.active_image_dims();
+        let (pane_w, pane_h) = self.image_pane_size.get();
+        let (cx, cy) = self.image_viewport.clamped_pan(
+            left_dims,
+            right_dims,
+            pane_w,
+            pane_h,
+            IMAGE_PANE_PADDING,
+        );
+        self.image_viewport.pan_x = cx;
+        self.image_viewport.pan_y = cy;
+    }
+
+    fn image_zoom_in(&mut self, cx: &mut Context<Self>) {
+        let cur = self.active_image_effective_scale();
+        self.image_viewport.zoom_in(cur);
+        self.clamp_image_pan();
+        cx.notify();
+    }
+
+    fn image_zoom_out(&mut self, cx: &mut Context<Self>) {
+        let cur = self.active_image_effective_scale();
+        self.image_viewport.zoom_out(cur);
+        self.clamp_image_pan();
+        cx.notify();
+    }
+
+    fn image_zoom_by(&mut self, factor: f32, cx: &mut Context<Self>) {
+        let cur = self.active_image_effective_scale();
+        self.image_viewport.zoom_by(factor, cur);
+        self.clamp_image_pan();
+        cx.notify();
+    }
+
+    fn image_set_fit(&mut self, cx: &mut Context<Self>) {
+        self.image_viewport.set_fit();
+        cx.notify();
+    }
+
+    fn image_set_actual_size(&mut self, cx: &mut Context<Self>) {
+        self.image_viewport.set_actual_size();
+        self.clamp_image_pan();
+        cx.notify();
+    }
+
+    fn image_toggle_fit_or_actual(&mut self, cx: &mut Context<Self>) {
+        self.image_viewport.toggle_fit_or_actual();
+        self.clamp_image_pan();
+        cx.notify();
+    }
+
+    fn image_set_backdrop(&mut self, backdrop: ImageBackdrop, cx: &mut Context<Self>) {
+        if self.image_viewport.backdrop != backdrop {
+            self.image_viewport.backdrop = backdrop;
+            cx.notify();
+        }
+    }
+
+    fn image_cycle_backdrop(&mut self, cx: &mut Context<Self>) {
+        self.image_viewport.cycle_backdrop();
+        cx.notify();
+    }
+
+    fn set_svg_source_mode(&mut self, source_mode: bool, cx: &mut Context<Self>) {
+        let can_toggle = self.active_file.as_ref().is_some_and(|af| af.svg_toggleable);
+        if !can_toggle || self.svg_source_mode == source_mode {
+            return;
+        }
+        self.svg_source_mode = source_mode;
+        if let Some(entry) = self.selected_entry().cloned() {
+            self.load_file_diff(entry, false, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_svg_view_mode(&mut self, cx: &mut Context<Self>) {
+        self.set_svg_source_mode(!self.svg_source_mode, cx);
+    }
+
+    fn handle_image_scroll_wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Lines(delta) => (delta.x * 28.0, delta.y * 28.0),
+            ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
+        };
+
+        if event.modifiers.control || event.modifiers.platform {
+            if dy.abs() > 0.01 {
+                let steps = (dy / 48.0).clamp(-3.0, 3.0);
+                let factor = 1.25f32.powf(steps);
+                self.image_zoom_by(factor, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if dx.abs() > 0.01 || dy.abs() > 0.01 {
+            let (left_dims, right_dims) = self.active_image_dims();
+            let pane_size = self.image_pane_size.get();
+            self.image_viewport.pan_by(
+                (dx, dy),
+                left_dims,
+                right_dims,
+                pane_size,
+                IMAGE_PANE_PADDING,
+            );
+            cx.notify();
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_image_mouse_down(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
+        if event.click_count >= 2 {
+            self.image_drag_last = None;
+            self.image_toggle_fit_or_actual(cx);
+            cx.stop_propagation();
+            return;
+        }
+        self.image_drag_last = Some((f32::from(event.position.x), f32::from(event.position.y)));
+        cx.stop_propagation();
+    }
+
+    fn handle_image_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((prev_x, prev_y)) = self.image_drag_last else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.image_drag_last = None;
+            return;
+        }
+        let cur_x = f32::from(event.position.x);
+        let cur_y = f32::from(event.position.y);
+        let dx = cur_x - prev_x;
+        let dy = cur_y - prev_y;
+        self.image_drag_last = Some((cur_x, cur_y));
+
+        if dx.abs() > 0.01 || dy.abs() > 0.01 {
+            let (left_dims, right_dims) = self.active_image_dims();
+            let pane_size = self.image_pane_size.get();
+            self.image_viewport.pan_by(
+                (dx, dy),
+                left_dims,
+                right_dims,
+                pane_size,
+                IMAGE_PANE_PADDING,
+            );
+            cx.notify();
+        }
+    }
+
+    fn handle_image_mouse_up(&mut self, _event: &MouseUpEvent, _cx: &mut Context<Self>) {
+        self.image_drag_last = None;
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -1147,7 +1396,52 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.active_input == ActiveInput::None {
-            match event.keystroke.key.as_str() {
+            let key = event.keystroke.key.as_str();
+            let has_alt = event.keystroke.modifiers.alt;
+            let has_cmd_or_ctrl = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+
+            if self.is_viewing_image() && !has_alt {
+                match key {
+                    "+" | "=" => {
+                        self.image_zoom_in(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "-" => {
+                        self.image_zoom_out(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "0" => {
+                        self.image_set_fit(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "1" if !has_cmd_or_ctrl => {
+                        self.image_set_actual_size(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    "b" if !has_cmd_or_ctrl => {
+                        self.image_cycle_backdrop(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+
+            if key == "v"
+                && !has_alt
+                && !has_cmd_or_ctrl
+                && self.active_file.as_ref().is_some_and(|af| af.svg_toggleable)
+            {
+                self.toggle_svg_view_mode(cx);
+                cx.stop_propagation();
+                return;
+            }
+
+            match key {
                 "right" if event.keystroke.modifiers.shift => {
                     self.pan_horizontal(8, cx);
                     cx.stop_propagation();
@@ -2579,6 +2873,8 @@ impl WorkspaceView {
             FileDiffBody::Text(td) => td.hunks.len(),
             _ => 0,
         };
+        let is_image_view = matches!(af.body, FileDiffBody::Image(_));
+        let svg_toggleable = af.svg_toggleable;
         let hunk_label = match af.active_hunk_index {
             Some(i) if hunk_count > 0 => format!("Hunk {}/{}", i + 1, hunk_count),
             _ => format!("{hunk_count} hunk{}", if hunk_count == 1 { "" } else { "s" }),
@@ -2669,6 +2965,44 @@ impl WorkspaceView {
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
+                            // 1-click Image / Source segmented toggle for SVG files
+                            .when(svg_toggleable, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .child(
+                                            segment_pill(
+                                                "btn-svg-image-mode",
+                                                "Image",
+                                                !self.svg_source_mode,
+                                                &t,
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.set_svg_source_mode(false, cx)
+                                                }),
+                                            ),
+                                        )
+                                        .child(
+                                            segment_pill(
+                                                "btn-svg-source-mode",
+                                                "Source",
+                                                self.svg_source_mode,
+                                                &t,
+                                            )
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.set_svg_source_mode(true, cx)
+                                                }),
+                                            ),
+                                        ),
+                                )
+                            })
                             // Subtle borderless hunk stepper (boundary-aware, matching commit nav)
                             .when(hunk_count > 0, |el| {
                                 let has_prev_hunk = af.active_hunk_index.is_some_and(|i| i > 0);
@@ -2786,7 +3120,9 @@ impl WorkspaceView {
                         .child(warnings.join("  •  ")),
                 )
             })
-            .when(self.search_open, |el| el.child(self.render_search_bar(cx)))
+            .when(self.search_open && !is_image_view, |el| {
+                el.child(self.render_search_bar(cx))
+            })
             .child(self.render_diff_body(cx))
             .into_any_element()
     }
@@ -2887,6 +3223,436 @@ impl WorkspaceView {
             )
     }
 
+    fn render_image_diff_view(
+        &self,
+        af: &ActiveFileState,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let Some(decoded) = &af.decoded_image else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(t.text_muted)
+                .child("Decoding image…")
+                .into_any_element();
+        };
+
+        let (summary_text, dims_changed) = format_image_diff_summary(decoded);
+        let eff_scale = self.active_image_effective_scale();
+        let zoom_label = format_zoom_label(self.image_viewport.zoom, eff_scale);
+        let is_fit = matches!(self.image_viewport.zoom, ImageZoomMode::Fit);
+        let is_actual = matches!(
+            self.image_viewport.zoom,
+            ImageZoomMode::Custom(z) if (z - 1.0).abs() < 0.005
+        );
+        let backdrop = self.image_viewport.backdrop;
+        let left_dims = decoded.left_dimensions();
+        let right_dims = decoded.right_dimensions();
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            // Compact image diff toolbar (metadata summary + synced zoom & backdrop controls)
+            .child(
+                div()
+                    .w_full()
+                    .h(px(32.0))
+                    .px(px(12.0))
+                    .bg(t.toolbar_bg)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_xs()
+                            .text_color(if dims_changed { t.warning_fg } else { t.text_muted })
+                            .child(summary_text),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            // Synced zoom controls
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(
+                                        compact_nav_arrow("btn-img-zoom-out", "−", true, &t)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.image_zoom_out(cx)
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.0))
+                                            .font_family(MONO_FONT_FAMILY)
+                                            .text_xs()
+                                            .text_color(t.text)
+                                            .child(zoom_label),
+                                    )
+                                    .child(
+                                        compact_nav_arrow("btn-img-zoom-in", "+", true, &t)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.image_zoom_in(cx)
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        segment_pill("btn-img-zoom-100", "1:1", is_actual, &t)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.image_set_actual_size(cx)
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        segment_pill("btn-img-zoom-fit", "Fit", is_fit, &t)
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.image_set_fit(cx)
+                                                }),
+                                            ),
+                                    ),
+                            )
+                            .child(div().w(px(1.0)).h(px(14.0)).bg(t.border))
+                            // Transparency backdrop toggle
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .child(
+                                        segment_pill(
+                                            "btn-img-bg-check",
+                                            ImageBackdrop::Checkerboard.label(),
+                                            backdrop == ImageBackdrop::Checkerboard,
+                                            &t,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.image_set_backdrop(
+                                                    ImageBackdrop::Checkerboard,
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segment_pill(
+                                            "btn-img-bg-dark",
+                                            ImageBackdrop::Dark.label(),
+                                            backdrop == ImageBackdrop::Dark,
+                                            &t,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.image_set_backdrop(ImageBackdrop::Dark, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        segment_pill(
+                                            "btn-img-bg-light",
+                                            ImageBackdrop::Light.label(),
+                                            backdrop == ImageBackdrop::Light,
+                                            &t,
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.image_set_backdrop(ImageBackdrop::Light, cx)
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    ),
+            )
+            // Side-by-side Before / After columns (always 2 columns so spatial semantics stay fixed)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(self.render_image_side_pane(
+                        "image-pane-left",
+                        Side::Left,
+                        &decoded.left,
+                        decoded.identical,
+                        left_dims,
+                        right_dims,
+                        cx,
+                    ))
+                    .child(div().w(px(1.0)).h_full().bg(t.border))
+                    .child(self.render_image_side_pane(
+                        "image-pane-right",
+                        Side::Right,
+                        &decoded.right,
+                        decoded.identical,
+                        left_dims,
+                        right_dims,
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_image_side_pane(
+        &self,
+        id: &'static str,
+        side: Side,
+        decoded_side: &DecodedImageSide,
+        identical: bool,
+        left_dims: Option<ImageDimensions>,
+        right_dims: Option<ImageDimensions>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let t = self.theme;
+        let (badge_sign, side_label, accent_color, header_tint) = match side {
+            Side::Left => (
+                if identical || matches!(decoded_side, DecodedImageSide::Missing) {
+                    " "
+                } else {
+                    "-"
+                },
+                "Before",
+                if identical || matches!(decoded_side, DecodedImageSide::Missing) {
+                    t.text_muted
+                } else {
+                    t.gutter_deleted
+                },
+                if identical || matches!(decoded_side, DecodedImageSide::Missing) {
+                    t.sidebar_bg
+                } else {
+                    t.row_modified_left_bg
+                },
+            ),
+            Side::Right => (
+                if identical || matches!(decoded_side, DecodedImageSide::Missing) {
+                    " "
+                } else {
+                    "+"
+                },
+                "After",
+                if identical || matches!(decoded_side, DecodedImageSide::Missing) {
+                    t.text_muted
+                } else {
+                    t.gutter_added
+                },
+                if identical || matches!(decoded_side, DecodedImageSide::Missing) {
+                    t.sidebar_bg
+                } else {
+                    t.row_modified_right_bg
+                },
+            ),
+        };
+
+        let meta = format_side_meta(decoded_side);
+        let viewport_bg = t.window_bg;
+
+        let body = match decoded_side {
+            DecodedImageSide::Missing => {
+                let placeholder = match side {
+                    Side::Left => "Not present in base",
+                    Side::Right => "Deleted in target",
+                };
+                div()
+                    .flex_1()
+                    .w_full()
+                    .bg(t.row_filler_bg)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(20.0))
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.panel_bg)
+                            .text_xs()
+                            .text_color(t.text_dim)
+                            .child(placeholder),
+                    )
+                    .into_any_element()
+            }
+            DecodedImageSide::Invalid { byte_len, reason } => div()
+                .flex_1()
+                .w_full()
+                .bg(viewport_bg)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .p(px(20.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.warning_fg)
+                        .child("Unable to render image"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(t.text_muted)
+                        .child(reason.clone()),
+                )
+                .child(
+                    div()
+                        .font_family(MONO_FONT_FAMILY)
+                        .text_xs()
+                        .text_color(t.text_dim)
+                        .child(fmt_bytes(*byte_len)),
+                )
+                .into_any_element(),
+            DecodedImageSide::Ready {
+                dimensions,
+                render_image,
+                ..
+            } => {
+                let is_dragging = self.image_drag_last.is_some();
+                div()
+                    .id(id)
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .bg(viewport_bg)
+                    .overflow_hidden()
+                    .when(is_dragging, |el| el.cursor_grabbing())
+                    .when(!is_dragging, |el| el.cursor_grab())
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                        this.handle_image_scroll_wheel(event, cx)
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            this.handle_image_mouse_down(event, cx)
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        this.handle_image_mouse_move(event, cx)
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                            this.handle_image_mouse_up(event, cx)
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                            this.handle_image_mouse_up(event, cx)
+                        }),
+                    )
+                    .child(render_image_canvas(
+                        render_image.clone(),
+                        *dimensions,
+                        left_dims,
+                        right_dims,
+                        self.image_viewport,
+                        self.image_pane_size.clone(),
+                        t,
+                    ))
+                    .into_any_element()
+            }
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(
+                // Compact Before / After pane header with colorblind-safe sign & per-side metadata
+                div()
+                    .w_full()
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .bg(header_tint)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .font_family(MONO_FONT_FAMILY)
+                                    .text_xs()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(accent_color)
+                                    .child(badge_sign),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(accent_color)
+                                    .child(side_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .font_family(MONO_FONT_FAMILY)
+                            .text_xs()
+                            .text_color(t.text_muted)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(meta),
+                    ),
+            )
+            .child(body)
+    }
+
     fn render_diff_body(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = self.theme;
         let Some(af) = &self.active_file else {
@@ -2894,6 +3660,7 @@ impl WorkspaceView {
         };
 
         match &af.body {
+            FileDiffBody::Image(_) => self.render_image_diff_view(af, cx).into_any_element(),
             FileDiffBody::Binary(summary) => div()
                 .flex_1()
                 .flex()
@@ -2967,6 +3734,7 @@ impl WorkspaceView {
                 left_bytes,
                 right_bytes,
                 limit_bytes,
+                reason,
             } => div()
                 .flex_1()
                 .flex()
@@ -2981,6 +3749,14 @@ impl WorkspaceView {
                         .text_color(t.warning_fg)
                         .child("Large File Diff Deferred"),
                 )
+                .when_some(reason.clone(), |el, msg| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(t.text)
+                            .child(msg),
+                    )
+                })
                 .child(
                     div()
                         .text_xs()
@@ -4482,6 +5258,7 @@ fn build_inclusive_picker_target(
 }
 
 fn build_file_diff_body(
+    path: &RelPath,
     content: &diffed_core::FileContentPair,
     opts: &DiffOptions,
 ) -> FileDiffBody {
@@ -4494,7 +5271,12 @@ fn build_file_diff_body(
             right_target: r.clone(),
         };
     }
-    compute_file_diff(content.left.as_deref(), content.right.as_deref(), opts)
+    compute_file_diff_with_path(
+        Some(path),
+        content.left.as_deref(),
+        content.right.as_deref(),
+        opts,
+    )
 }
 
 fn fmt_opt_bytes(b: Option<usize>) -> String {
@@ -4653,5 +5435,132 @@ mod tests {
                 rev_spec: "bbbb2222".into(),
             }
         );
+    }
+
+    /// Creates a valid uncompressed 24-bit BMP of the requested dimensions and RGB fill color.
+    fn make_solid_bmp(width: u32, height: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+        let row_stride = (width * 3).div_ceil(4) * 4;
+        let pixel_bytes = row_stride * height;
+        let file_size = 54 + pixel_bytes;
+        let mut out = Vec::with_capacity(file_size as usize);
+        // BITMAPFILEHEADER (14 bytes)
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        // BITMAPINFOHEADER (40 bytes)
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&(width as i32).to_le_bytes());
+        out.extend_from_slice(&(height as i32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // planes
+        out.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        out.extend_from_slice(&0u32.to_le_bytes()); // compression (BI_RGB)
+        out.extend_from_slice(&pixel_bytes.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        // Pixel rows (BGR + row padding)
+        for _ in 0..height {
+            for _ in 0..width {
+                out.extend_from_slice(&[b, g, r]);
+            }
+            let pad = (row_stride - width * 3) as usize;
+            out.resize(out.len() + pad, 0);
+        }
+        out
+    }
+
+    #[gpui::test]
+    fn headless_gpui_image_diff_and_svg_source_toggle(cx: &mut gpui::TestAppContext) {
+        let dir_a = tempdir().unwrap();
+        let dir_b = tempdir().unwrap();
+
+        let left_bmp = make_solid_bmp(100, 80, 220, 40, 40);
+        let right_bmp = make_solid_bmp(200, 160, 40, 200, 80);
+        fs::write(dir_a.path().join("a_pic.bmp"), &left_bmp).unwrap();
+        fs::write(dir_b.path().join("a_pic.bmp"), &right_bmp).unwrap();
+
+        let svg_left = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="red"/></svg>"#;
+        let svg_right = br#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><circle cx="32" cy="32" r="24" fill="green"/></svg>"#;
+        fs::write(dir_a.path().join("b_icon.svg"), svg_left).unwrap();
+        fs::write(dir_b.path().join("b_icon.svg"), svg_right).unwrap();
+
+        let target = ComparisonTarget::DirPair {
+            left: dir_a.path().to_path_buf(),
+            right: dir_b.path().to_path_buf(),
+            show_identical: false,
+        };
+
+        let config = LaunchConfig {
+            initial_target: None,
+            startup_error: None,
+            diff_options: DiffOptions::default(),
+            fold_enabled: true,
+            theme: ThemeKind::Dark,
+        };
+
+        cx.update(|cx| {
+            crate::assets::register_bundled_fonts(cx);
+            register_keybindings(cx);
+        });
+
+        let (view, cx) = cx.add_window_view(|window, cx| WorkspaceView::new(config, window, cx));
+        view.update(cx, |view, cx| {
+            view.load_target_blocking_for_test(target, cx);
+
+            // First file (`a_pic.bmp`) decodes both sides into GPU RenderImages with true dimensions.
+            let af = view.active_file.as_ref().unwrap();
+            assert_eq!(af.entry.path.as_str(), "a_pic.bmp");
+            assert!(matches!(af.body, FileDiffBody::Image(_)));
+            assert!(!af.svg_toggleable);
+            let decoded = af.decoded_image.as_ref().unwrap();
+            assert_eq!(decoded.left_dimensions(), ImageDimensions::new(100, 80));
+            assert_eq!(decoded.right_dimensions(), ImageDimensions::new(200, 160));
+            assert!(decoded.left.render_image().is_some());
+            assert!(decoded.right.render_image().is_some());
+
+            // Zoom, backdrop, and Fit transitions update shared viewport state cleanly.
+            view.image_zoom_in(cx);
+            assert!(matches!(view.image_viewport.zoom, ImageZoomMode::Custom(z) if z > 1.0));
+            view.image_set_backdrop(ImageBackdrop::Dark, cx);
+            assert_eq!(view.image_viewport.backdrop, ImageBackdrop::Dark);
+
+            // Switching to `b_icon.svg` resets zoom to Fit while preserving backdrop,
+            // and opens SVG in Image view by default with Source toggle enabled.
+            let svg_id = FileIdentity::new(RelPath::new("b_icon.svg"));
+            view.selected_file_id = Some(svg_id);
+            view.svg_source_mode = false;
+            view.image_viewport.reset_for_new_file();
+            let entry = view.selected_entry().cloned().unwrap();
+            let content = view.source.as_ref().unwrap().load_content(&entry);
+            let mut opts = view.diff_options;
+            opts.prefer_image_view = true;
+            let body = build_file_diff_body(&entry.path, &content, &opts);
+            let decoded_svg = match &body {
+                FileDiffBody::Image(img) => Some(decode_image_diff(img, &cx.svg_renderer())),
+                _ => None,
+            };
+            view.apply_file_diff(entry.clone(), body, decoded_svg, true, HighlightedDiff::default(), cx);
+
+            assert_eq!(view.image_viewport.zoom, ImageZoomMode::Fit);
+            assert_eq!(view.image_viewport.backdrop, ImageBackdrop::Dark);
+            let af = view.active_file.as_ref().unwrap();
+            assert!(matches!(af.body, FileDiffBody::Image(_)));
+            assert!(af.svg_toggleable);
+            let dec_svg = af.decoded_image.as_ref().unwrap();
+            assert!(dec_svg.left.render_image().is_some());
+            assert!(dec_svg.right.render_image().is_some());
+
+            // Toggling SVG to Source mode produces a TextDiff while keeping `svg_toggleable = true`.
+            opts.prefer_image_view = false;
+            let source_body = build_file_diff_body(&entry.path, &content, &opts);
+            assert!(matches!(source_body, FileDiffBody::Text(_)));
+            view.svg_source_mode = true;
+            view.apply_file_diff(entry, source_body, None, true, HighlightedDiff::default(), cx);
+            let af = view.active_file.as_ref().unwrap();
+            assert!(matches!(af.body, FileDiffBody::Text(_)));
+            assert!(af.svg_toggleable);
+        });
     }
 }

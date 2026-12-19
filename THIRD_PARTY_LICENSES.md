@@ -24,8 +24,8 @@ Red Hat, Inc. per the SIL OFL 1.1 license. The font files are bundled unmodified
 ## Direct Crate Dependencies
 
 Direct dependencies are declared in the workspace manifest [`Cargo.toml`](Cargo.toml)
-(`gpui`, `gix`, `imara-diff`, `syntect`, `notify`, `blake3`, `ignore`, `clap`,
-`thiserror`, `time`).
+(`gpui`, `gix`, `imara-diff`, `imagesize`, `syntect`, `notify`, `blake3`, `ignore`,
+`clap`, `thiserror`, `time`).
 
 To generate a complete version-pinned transitive license inventory for release
 artifacts, run:
